@@ -293,6 +293,7 @@ impl eframe::App for BoltDmApp {
                             if let Err(error) = self.manager.remove(cap_id, false) {
                                 self.show_toast(ctx, format!("Browser handoff failed: {error}"), true);
                             } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                                 self.add_dialog.open_from_browser(
                                     &download,
                                     &self.snapshot.config,

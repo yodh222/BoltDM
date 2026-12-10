@@ -66,6 +66,35 @@ async function sendToBoltDm({ url, filename, referer, port, confirm = true }) {
   return res.json();
 }
 
+// Used by the document-start content script. Handling a direct download link
+// before navigation begins prevents Chromium from opening its own Save As UI.
+async function handoffDirectClick({ url, filename, referer }) {
+  const settings = await getSettings();
+  if (!settings.enabled) return false;
+  if (!(await pingBoltDm(settings.port))) return false;
+  try {
+    await sendToBoltDm({
+      url,
+      filename,
+      referer,
+      port: settings.port,
+      confirm: true
+    });
+    return true;
+  } catch (err) {
+    console.warn("[BoltDM] Direct-link handoff failed:", err);
+    return false;
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type !== "boltdm-direct-download") return;
+  handoffDirectClick(message.payload)
+    .then((accepted) => sendResponse({ accepted }))
+    .catch(() => sendResponse({ accepted: false }));
+  return true;
+});
+
 function shouldSkipByExtension(url, filename, skipListRaw) {
   const skipSet = new Set(
     (skipListRaw || "")

@@ -40,6 +40,13 @@ Leave the BoltDM extension's **Auto-Capture Downloads** enabled. Future download
 will be cancelled immediately after the browser creates them and handed to BoltDM's
 own confirmation dialog.
 
+For direct file links (for example `.zip`, `.iso`, `.exe`, and links marked with the
+HTML `download` attribute), the extension intercepts the click *before* Chromium starts
+a download. BoltDM is focused immediately and shows its own confirmation dialog, so no
+browser Save As window is created. Websites that generate downloads through custom
+JavaScript or opaque URLs can only be intercepted after Chromium creates the download;
+use **Download with BoltDM** from the right-click menu for those sites.
+
 For maximum legitimate throughput, enable **Turbo mode** in the desktop app's
 **Settings** before creating the download. Browser downloads inherit the desktop
 default because the extension leaves the connection count unset.
