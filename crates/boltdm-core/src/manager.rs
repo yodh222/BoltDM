@@ -26,6 +26,14 @@ use uuid::Uuid;
 
 const TICK_INTERVAL_MS: u64 = 125;
 const MAX_SPEED_HISTORY: usize = 60;
+const ADAPTIVE_INITIAL_WORKERS: usize = 4;
+const ADAPTIVE_STEP_WORKERS: usize = 2;
+const ADAPTIVE_SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
+const MIN_SPEED_GAIN_TO_RAMP: f64 = 1.08;
+
+fn spawn_ranged_worker(set: &mut JoinSet<Result<(), CoreError>>, ctx: WorkerContext) {
+    set.spawn(run_ranged_worker(ctx));
+}
 
 struct ActiveRuntime {
     cancel: CancellationToken,
@@ -1048,8 +1056,13 @@ impl DownloadManager {
                 let worker_count = (connections as usize).clamp(1, 32);
                 let mut set = JoinSet::new();
                 let worker_cancel = cancel.child_token();
+                let throttle_signals = Arc::new(AtomicU64::new(0));
+                let mut workers_started = 0usize;
 
-                for _ in 0..worker_count {
+                // Begin conservatively and prove that more parallel requests are helping
+                // before opening them. This is kinder to servers than starting all 32 at once.
+                let initial_workers = worker_count.min(ADAPTIVE_INITIAL_WORKERS);
+                for _ in 0..initial_workers {
                     let wctx = WorkerContext {
                         client: self.inner.client.clone(),
                         url: final_url.clone(),
@@ -1060,33 +1073,90 @@ impl DownloadManager {
                         limiter: Arc::clone(&self.inner.limiter),
                         cancel: worker_cancel.clone(),
                         bytes_counter: Arc::clone(&bytes_counter),
+                        throttle_signals: Arc::clone(&throttle_signals),
                     };
-                    set.spawn(run_ranged_worker(wctx));
+                    spawn_ranged_worker(&mut set, wctx);
+                    workers_started += 1;
                 }
 
                 let mut first_error: Option<CoreError> = None;
                 let mut remote_changed = false;
+                let mut ramp_interval = tokio::time::interval(ADAPTIVE_SAMPLE_INTERVAL);
+                ramp_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Consume the immediate first tick; every later tick is a real observation window.
+                ramp_interval.tick().await;
+                let mut last_sample_bytes = bytes_counter.load(Ordering::Relaxed);
+                let mut last_sample_at = Instant::now();
+                let mut last_speed: Option<f64> = None;
+                let mut last_throttle_signals = 0u64;
+                let mut stop_ramping = false;
 
-                while let Some(joined) = set.join_next().await {
-                    match joined {
-                        Ok(Ok(())) => {}
-                        Ok(Err(CoreError::Cancelled)) => {}
-                        Ok(Err(CoreError::RemoteChanged)) => {
-                            remote_changed = true;
-                            worker_cancel.cancel();
-                        }
-                        Ok(Err(err)) => {
-                            if first_error.is_none() {
-                                first_error = Some(err);
+                while !set.is_empty() {
+                    tokio::select! {
+                        joined = set.join_next() => {
+                            let Some(joined) = joined else { continue; };
+                            match joined {
+                                Ok(Ok(())) => {}
+                                Ok(Err(CoreError::Cancelled)) => {}
+                                Ok(Err(CoreError::RemoteChanged)) => {
+                                    remote_changed = true;
+                                    worker_cancel.cancel();
+                                }
+                                Ok(Err(err)) => {
+                                    if first_error.is_none() {
+                                        first_error = Some(err);
+                                    }
+                                    worker_cancel.cancel();
+                                }
+                                Err(join_err) => {
+                                    if first_error.is_none() {
+                                        first_error =
+                                            Some(CoreError::Other(format!("Worker panicked: {join_err}")));
+                                    }
+                                    worker_cancel.cancel();
+                                }
                             }
-                            worker_cancel.cancel();
                         }
-                        Err(join_err) => {
-                            if first_error.is_none() {
-                                first_error =
-                                    Some(CoreError::Other(format!("Worker panicked: {join_err}")));
+                        _ = ramp_interval.tick(), if !stop_ramping && workers_started < worker_count => {
+                            let now = Instant::now();
+                            let current_bytes = bytes_counter.load(Ordering::Relaxed);
+                            let elapsed = now.duration_since(last_sample_at).as_secs_f64().max(0.001);
+                            let speed = current_bytes.saturating_sub(last_sample_bytes) as f64 / elapsed;
+                            let signals = throttle_signals.load(Ordering::Relaxed);
+
+                            // A 429/5xx is an explicit signal to stop adding pressure. Existing
+                            // workers continue with their retry backoff and finish normally.
+                            if signals > last_throttle_signals {
+                                stop_ramping = true;
+                                tracing::debug!(id = %id, signals, "adaptive concurrency stopped after server backpressure");
+                            } else if last_speed.is_none_or(|previous| speed >= previous * MIN_SPEED_GAIN_TO_RAMP) {
+                                let to_start = ADAPTIVE_STEP_WORKERS.min(worker_count - workers_started);
+                                for _ in 0..to_start {
+                                    let wctx = WorkerContext {
+                                        client: self.inner.client.clone(),
+                                        url: final_url.clone(),
+                                        part_path: part_path.clone(),
+                                        if_range_validator: if_range_validator.clone(),
+                                        custom_headers: headers.clone(),
+                                        coordinator: Arc::clone(&coordinator),
+                                        limiter: Arc::clone(&self.inner.limiter),
+                                        cancel: worker_cancel.clone(),
+                                        bytes_counter: Arc::clone(&bytes_counter),
+                                        throttle_signals: Arc::clone(&throttle_signals),
+                                    };
+                                    spawn_ranged_worker(&mut set, wctx);
+                                    workers_started += 1;
+                                }
+                                tracing::debug!(id = %id, workers_started, speed_bps = speed as u64, "adaptive concurrency increased");
+                            } else {
+                                stop_ramping = true;
+                                tracing::debug!(id = %id, workers_started, speed_bps = speed as u64, "adaptive concurrency reached throughput plateau");
                             }
-                            worker_cancel.cancel();
+
+                            last_sample_bytes = current_bytes;
+                            last_sample_at = now;
+                            last_speed = Some(speed);
+                            last_throttle_signals = signals;
                         }
                     }
                 }

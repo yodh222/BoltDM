@@ -26,6 +26,9 @@ pub struct WorkerContext {
     pub limiter: Arc<BandwidthLimiter>,
     pub cancel: CancellationToken,
     pub bytes_counter: Arc<AtomicU64>,
+    /// Counts server-side backpressure responses so the manager can stop
+    /// increasing parallelism before the server is overwhelmed.
+    pub throttle_signals: Arc<AtomicU64>,
 }
 
 /// Run a single ranged worker loop: claims segments (including dynamically stolen ones)
@@ -98,6 +101,7 @@ pub async fn run_ranged_worker(ctx: WorkerContext) -> Result<(), CoreError> {
             }
 
             if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                ctx.throttle_signals.fetch_add(1, Ordering::Relaxed);
                 attempt += 1;
                 if attempt > MAX_RETRIES_PER_SEGMENT {
                     writer.flush()?;
