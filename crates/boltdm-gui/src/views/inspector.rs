@@ -3,6 +3,7 @@ use crate::widgets::download_row::status_badge;
 use crate::widgets::segment_bar::show_segment_map;
 use crate::widgets::speed_graph::show_speed_graph;
 use boltdm_core::{DownloadId, DownloadSnapshot, DownloadStatus};
+use chrono::Local;
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextEdit, Ui, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +14,9 @@ pub enum InspectorAction {
     CopyUrl(DownloadId),
     VerifySha256(DownloadId),
     CopySha256(DownloadId),
+    StartNow(DownloadId),
+    SchedulePlus15m(DownloadId),
+    ClearSchedule(DownloadId),
 }
 
 pub fn show_inspector(
@@ -41,10 +45,27 @@ pub fn show_inspector(
                         .color(palette.text_primary),
                 );
                 let (st_lbl, st_col) = status_badge(&dl.status, palette);
-                ui.label(RichText::new(format!("[{st_lbl}]")).small().strong().color(st_col));
+                ui.label(
+                    RichText::new(format!("[{st_lbl}]"))
+                        .small()
+                        .strong()
+                        .color(st_col),
+                );
+
+                if !dl.custom_headers.is_empty() {
+                    ui.label(
+                        RichText::new(format!("({} custom hdrs)", dl.custom_headers.len()))
+                            .small()
+                            .color(palette.text_secondary),
+                    );
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Close inspector").clicked() {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Close inspector")
+                        .clicked()
+                    {
                         action = Some(InspectorAction::Close);
                     }
                     if ui.small_button("Copy URL").clicked() {
@@ -53,8 +74,22 @@ pub fn show_inspector(
                     if ui.small_button("Show in Folder").clicked() {
                         action = Some(InspectorAction::OpenFolder(dl.id));
                     }
-                    if dl.status == DownloadStatus::Completed && ui.small_button("Open File").clicked() {
+                    if dl.status == DownloadStatus::Completed
+                        && ui.small_button("Open File").clicked()
+                    {
                         action = Some(InspectorAction::OpenFile(dl.id));
+                    }
+                    if dl.status == DownloadStatus::Scheduled {
+                        if ui.small_button("Clear Schedule").clicked() {
+                            action = Some(InspectorAction::ClearSchedule(dl.id));
+                        }
+                        if ui.small_button("Start Now").clicked() {
+                            action = Some(InspectorAction::StartNow(dl.id));
+                        }
+                    } else if dl.status == DownloadStatus::Paused
+                        && ui.small_button("Schedule +15m").clicked()
+                    {
+                        action = Some(InspectorAction::SchedulePlus15m(dl.id));
                     }
                 });
             });
@@ -78,6 +113,8 @@ pub fn show_inspector(
                                     dl.active_workers,
                                     dl.segments.len()
                                 )
+                            } else if dl.total_size.is_none() && dl.downloaded_bytes == 0 {
+                                "Pending probe".to_string()
                             } else {
                                 "Single-stream".to_string()
                             };
@@ -99,11 +136,20 @@ pub fn show_inspector(
                         };
                         ui.label(RichText::new(size_info).small().color(palette.text_secondary));
                         ui.label(RichText::new("•").small().color(palette.text_secondary));
-                        ui.label(
-                            RichText::new(format!("ETA: {}", format_eta(dl.eta_seconds)))
-                                .small()
-                                .color(palette.text_secondary),
-                        );
+                        if let Some(ts) = dl.scheduled_at {
+                            let local_str = ts.with_timezone(&Local).format("%H:%M:%S");
+                            ui.label(
+                                RichText::new(format!("Scheduled: {local_str}"))
+                                    .small()
+                                    .color(palette.accent),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("ETA: {}", format_eta(dl.eta_seconds)))
+                                    .small()
+                                    .color(palette.text_secondary),
+                            );
+                        }
                     });
                 });
 
@@ -135,7 +181,12 @@ pub fn show_inspector(
 
             // Metadata + SHA-256 verification strip
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Path:").small().strong().color(palette.text_secondary));
+                ui.label(
+                    RichText::new("Path:")
+                        .small()
+                        .strong()
+                        .color(palette.text_secondary),
+                );
                 ui.add(
                     egui::Label::new(
                         RichText::new(dl.dest_path.to_string_lossy().as_ref())
@@ -147,7 +198,12 @@ pub fn show_inspector(
             });
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("URL:").small().strong().color(palette.text_secondary));
+                ui.label(
+                    RichText::new("URL:")
+                        .small()
+                        .strong()
+                        .color(palette.text_secondary),
+                );
                 ui.add(
                     egui::Label::new(
                         RichText::new(&dl.final_url)

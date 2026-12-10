@@ -2,12 +2,14 @@
 
 mod app;
 mod theme;
+mod tray;
 mod views;
 mod widgets;
 
 use app::BoltDmApp;
 use boltdm_core::{build_http_client, DownloadManager};
 use tracing_subscriber::EnvFilter;
+use tray::build_viewport_icon;
 
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
@@ -16,7 +18,7 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    // Dedicated multi-threaded Tokio runtime for high-throughput async I/O.
+    // Dedicated multi-threaded Tokio runtime for high-throughput async I/O & localhost IPC.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("boltdm-worker")
@@ -33,8 +35,9 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("BoltDM — Rust Native Download Manager")
-            .with_inner_size([1120.0, 700.0])
-            .with_min_inner_size([860.0, 540.0]),
+            .with_icon(std::sync::Arc::new(build_viewport_icon()))
+            .with_inner_size([1140.0, 720.0])
+            .with_min_inner_size([880.0, 560.0]),
         ..Default::default()
     };
 

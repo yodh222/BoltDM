@@ -1,5 +1,6 @@
 use crate::theme::{file_type_badge, format_bytes, format_eta, format_speed, Palette};
 use boltdm_core::{DownloadId, DownloadSnapshot, DownloadStatus};
+use chrono::{Local, Utc};
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, StrokeKind, Ui,
     Vec2,
@@ -12,6 +13,8 @@ pub enum RowAction {
     Resume(DownloadId),
     OpenFile(DownloadId),
     OpenFolder(DownloadId),
+    MoveUp(DownloadId),
+    MoveDown(DownloadId),
     RequestDelete(DownloadId),
 }
 
@@ -38,7 +41,7 @@ pub fn show_download_row(
         .fill(bg)
         .stroke(border)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 10));
+        .inner_margin(Margin::symmetric(12, 9));
 
     let resp = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -70,22 +73,35 @@ pub fn show_download_row(
 
             // Middle: Filename, metrics, progress bar
             ui.vertical(|ui| {
-                // Top row: filename + inline action buttons on the right
+                // Top row: filename + source chip + inline action buttons on the right
                 ui.horizontal(|ui| {
                     let name_text = RichText::new(&dl.filename)
                         .strong()
                         .size(13.5)
                         .color(palette.text_primary);
-                    let name_resp = ui.add(
-                        egui::Label::new(name_text)
-                            .truncate()
-                            .sense(Sense::click()),
-                    );
+                    let name_resp = ui
+                        .add(egui::Label::new(name_text).truncate().sense(Sense::click()))
+                        .on_hover_text(&dl.final_url);
                     if name_resp.clicked() {
                         action = Some(RowAction::Select(dl.id));
                     }
                     if name_resp.double_clicked() && dl.status == DownloadStatus::Completed {
                         action = Some(RowAction::OpenFile(dl.id));
+                    }
+
+                    if dl.source.as_deref() == Some("browser") {
+                        Frame::new()
+                            .fill(palette.accent.linear_multiply(0.15))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Browser")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(palette.accent),
+                                );
+                            });
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -113,6 +129,11 @@ pub fn show_download_row(
                                     action = Some(RowAction::Pause(dl.id));
                                 }
                             }
+                            DownloadStatus::Scheduled => {
+                                if ui.small_button("Start Now").clicked() {
+                                    action = Some(RowAction::Resume(dl.id));
+                                }
+                            }
                             DownloadStatus::Paused => {
                                 if ui.small_button("Resume").clicked() {
                                     action = Some(RowAction::Resume(dl.id));
@@ -129,10 +150,27 @@ pub fn show_download_row(
                                 }
                             }
                         }
+
+                        if dl.status != DownloadStatus::Completed {
+                            if ui
+                                .small_button("v")
+                                .on_hover_text("Lower queue priority")
+                                .clicked()
+                            {
+                                action = Some(RowAction::MoveDown(dl.id));
+                            }
+                            if ui
+                                .small_button("^")
+                                .on_hover_text("Raise queue priority")
+                                .clicked()
+                            {
+                                action = Some(RowAction::MoveUp(dl.id));
+                            }
+                        }
                     });
                 });
 
-                ui.add_space(2.0);
+                ui.add_space(3.0);
 
                 // Middle progress bar (compact 6px rounded bar)
                 let frac = dl.progress_fraction();
@@ -143,6 +181,7 @@ pub fn show_download_row(
                 let fill_color = match dl.status {
                     DownloadStatus::Completed => palette.success,
                     DownloadStatus::Paused => palette.warning,
+                    DownloadStatus::Scheduled => Color32::from_rgb(168, 85, 247),
                     DownloadStatus::Failed(_) => palette.danger,
                     _ => palette.accent,
                 };
@@ -154,17 +193,35 @@ pub fn show_download_row(
                     bp.rect_filled(fill, CornerRadius::same(3), fill_color);
                 }
 
-                ui.add_space(3.0);
+                ui.add_space(4.0);
 
-                // Bottom metadata strip: status pill, bytes, speed, ETA, connections
+                // Bottom metadata strip: status chip, bytes, speed, ETA, connections
                 ui.horizontal(|ui| {
                     let (status_label, status_color) = status_badge(&dl.status, palette);
-                    ui.label(
-                        RichText::new(status_label)
-                            .small()
-                            .strong()
-                            .color(status_color),
-                    );
+                    Frame::new()
+                        .fill(status_color.linear_multiply(0.14))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(6, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(status_label)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(status_color),
+                            );
+                        });
+
+                    if dl.status == DownloadStatus::Scheduled {
+                        if let Some(ts) = dl.scheduled_at {
+                            let local_str = ts.with_timezone(&Local).format("%H:%M:%S").to_string();
+                            let rem = (ts - Utc::now()).num_seconds().max(0) as u64;
+                            ui.label(
+                                RichText::new(format!("Starts at {local_str} (in {})", format_eta(Some(rem))))
+                                    .small()
+                                    .color(status_color),
+                            );
+                        }
+                    }
 
                     ui.label(RichText::new("•").small().color(palette.text_secondary));
 
@@ -232,6 +289,7 @@ pub fn show_download_row(
 
 pub fn status_badge(status: &DownloadStatus, p: &Palette) -> (&'static str, Color32) {
     match status {
+        DownloadStatus::Scheduled => ("Scheduled", Color32::from_rgb(168, 85, 247)),
         DownloadStatus::Queued => ("Queued", p.text_secondary),
         DownloadStatus::Probing => ("Connecting...", p.accent),
         DownloadStatus::Downloading => ("Downloading", p.accent),

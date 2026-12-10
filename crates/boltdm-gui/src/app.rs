@@ -1,11 +1,13 @@
 use crate::theme::{apply_theme, open_downloaded_file, reveal_in_folder, Palette};
-use crate::views::add_dialog::AddDialogState;
+use crate::tray::{SystemTrayHandle, TrayCommand};
+use crate::views::add_dialog::{AddDialogState, AddDialogSubmit};
 use crate::views::inspector::{show_inspector, InspectorAction};
 use crate::views::settings::SettingsDialogState;
 use crate::views::sidebar::{show_sidebar, FilterCategory};
 use crate::views::toolbar::{show_toolbar, ToolbarAction};
 use crate::widgets::download_row::{show_download_row, RowAction};
 use boltdm_core::{DownloadId, DownloadManager, ManagerSnapshot};
+use chrono::{Duration as ChronoDuration, Utc};
 use egui::{Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -24,6 +26,9 @@ pub struct BoltDmApp {
     snapshot: ManagerSnapshot,
     palette: Palette,
     applied_dark_mode: Option<bool>,
+    tray: Option<SystemTrayHandle>,
+    allow_quit: bool,
+    last_seen_browser_seq: u64,
 
     filter: FilterCategory,
     search_query: String,
@@ -48,9 +53,11 @@ impl BoltDmApp {
         let snapshot = snapshot_rx.borrow().clone();
         let dark = snapshot.config.dark_mode;
         let palette = apply_theme(&cc.egui_ctx, dark);
+        let tray = SystemTrayHandle::try_create(cc.egui_ctx.clone(), manager.clone());
 
         let add_dialog = AddDialogState::new(&snapshot.config);
         let settings_dialog = SettingsDialogState::new(&snapshot.config);
+        let last_seen_browser_seq = snapshot.browser_capture_seq;
 
         Self {
             manager,
@@ -59,6 +66,9 @@ impl BoltDmApp {
             snapshot,
             palette,
             applied_dark_mode: Some(dark),
+            tray,
+            allow_quit: false,
+            last_seen_browser_seq,
             filter: FilterCategory::All,
             search_query: String::new(),
             selected_id: None,
@@ -79,6 +89,45 @@ impl BoltDmApp {
             expires_at: Instant::now() + Duration::from_secs(3),
         });
         ctx.request_repaint_after(Duration::from_secs(3));
+    }
+
+    fn handle_tray_and_close(&mut self, ctx: &egui::Context) {
+        if let Some(ref tray) = self.tray {
+            for cmd in tray.poll_commands() {
+                match cmd {
+                    TrayCommand::ShowWindow => {}
+                    TrayCommand::OpenAddDialog => {
+                        self.add_dialog.open_with_url(
+                            None,
+                            &self.snapshot.config,
+                            &self.manager,
+                            &self.rt,
+                            ctx,
+                        );
+                    }
+                    TrayCommand::QuitApp => {
+                        self.allow_quit = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+
+        // Ctrl+Q cleanly quits even if minimize_to_tray is enabled.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+            self.allow_quit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // Intercept window close button when minimize-to-tray is active.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.snapshot.config.minimize_to_tray
+            && self.tray.is_some()
+            && !self.allow_quit
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
     }
 
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
@@ -203,6 +252,17 @@ impl eframe::App for BoltDmApp {
         // Pull newest engine snapshot only when updated (zero polling / 0% idle CPU).
         if self.snapshot_rx.has_changed().unwrap_or(false) {
             self.snapshot = self.snapshot_rx.borrow_and_update().clone();
+            if let Some(ref mut tray) = self.tray {
+                tray.update_tooltip(self.snapshot.active_count, self.snapshot.global_speed_bps);
+            }
+            if self.snapshot.browser_capture_seq != self.last_seen_browser_seq {
+                self.last_seen_browser_seq = self.snapshot.browser_capture_seq;
+                if let Some((cap_id, ref name)) = self.snapshot.last_browser_capture {
+                    self.selected_id = Some(cap_id);
+                    let msg = format!("Captured from Browser: {name}");
+                    self.show_toast(ctx, msg, false);
+                }
+            }
         }
 
         // Keep theme synced with config.
@@ -211,6 +271,7 @@ impl eframe::App for BoltDmApp {
             self.applied_dark_mode = Some(self.snapshot.config.dark_mode);
         }
 
+        self.handle_tray_and_close(ctx);
         self.handle_shortcuts_and_drops(ctx);
         self.poll_background_results(ctx);
 
@@ -275,7 +336,7 @@ impl eframe::App for BoltDmApp {
 
         // Left Sidebar
         egui::SidePanel::left("sidebar")
-            .exact_width(205.0)
+            .exact_width(210.0)
             .resizable(false)
             .frame(
                 Frame::new()
@@ -323,6 +384,19 @@ impl eframe::App for BoltDmApp {
                                     copy_to_clipboard(hash);
                                     self.show_toast(ctx, "Copied SHA-256 hash", false);
                                 }
+                            }
+                            InspectorAction::StartNow(id) => {
+                                let _ = self.manager.resume(id);
+                                self.show_toast(ctx, "Starting download now", false);
+                            }
+                            InspectorAction::SchedulePlus15m(id) => {
+                                let ts = Utc::now() + ChronoDuration::minutes(15);
+                                let _ = self.manager.set_schedule(id, Some(ts));
+                                self.show_toast(ctx, "Scheduled to start in 15 minutes", false);
+                            }
+                            InspectorAction::ClearSchedule(id) => {
+                                let _ = self.manager.set_schedule(id, None);
+                                self.show_toast(ctx, "Schedule cleared", false);
                             }
                             InspectorAction::VerifySha256(id) => {
                                 self.hashing_id = Some(id);
@@ -395,7 +469,7 @@ impl eframe::App for BoltDmApp {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(
-                                    "Press Ctrl+N or click '+ Add URL' to start multi-segment downloads with zero-merge disk I/O.",
+                                    "Press Ctrl+N, click '+ Add URL', or trigger a download in Chrome/Edge with the BoltDM extension.",
                                 )
                                 .color(palette.text_secondary),
                             );
@@ -444,6 +518,12 @@ impl eframe::App for BoltDmApp {
                                         RowAction::OpenFolder(_) => {
                                             reveal_in_folder(&dl.dest_path);
                                         }
+                                        RowAction::MoveUp(id) => {
+                                            self.manager.move_download(id, true);
+                                        }
+                                        RowAction::MoveDown(id) => {
+                                            self.manager.move_download(id, false);
+                                        }
                                         RowAction::RequestDelete(id) => {
                                             self.delete_confirm_id = Some(id);
                                         }
@@ -456,23 +536,50 @@ impl eframe::App for BoltDmApp {
             });
 
         // Modals
-        if let Some(req) = self
+        if let Some(submit) = self
             .add_dialog
             .show(ctx, &self.manager, &self.rt, &palette)
         {
-            match self.manager.add_download(req) {
-                Ok(id) => {
-                    self.selected_id = Some(id);
-                    self.expected_sha256.clear();
-                    self.show_toast(ctx, "Download added", false);
-                }
-                Err(e) => {
-                    self.show_toast(ctx, format!("Failed to add download: {e}"), true);
+            match submit {
+                AddDialogSubmit::Single(req) => match self.manager.add_download(*req) {
+                    Ok(id) => {
+                        self.selected_id = Some(id);
+                        self.expected_sha256.clear();
+                        self.show_toast(ctx, "Download added", false);
+                    }
+                    Err(e) => {
+                        self.show_toast(ctx, format!("Failed to add download: {e}"), true);
+                    }
+                },
+                AddDialogSubmit::Batch {
+                    urls,
+                    save_dir,
+                    connections,
+                    start_immediately,
+                    scheduled_at,
+                    custom_headers,
+                } => {
+                    let results = self.manager.add_batch_downloads(
+                        urls,
+                        Some(save_dir),
+                        Some(connections),
+                        start_immediately,
+                        scheduled_at,
+                        custom_headers,
+                    );
+                    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+                    if let Some(Ok(first_id)) = results.into_iter().find(|r| r.is_ok()) {
+                        self.selected_id = Some(first_id);
+                    }
+                    self.show_toast(ctx, format!("Added {ok_count} batch download(s)"), false);
                 }
             }
         }
 
-        if let Some(new_cfg) = self.settings_dialog.show(ctx, &palette) {
+        if let Some(new_cfg) =
+            self.settings_dialog
+                .show(ctx, self.snapshot.ipc_listening_port, &palette)
+        {
             self.manager.update_config(new_cfg);
             self.show_toast(ctx, "Settings saved", false);
         }
@@ -481,7 +588,8 @@ impl eframe::App for BoltDmApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Gracefully flush active download buffers and save state.json on exit.
+        // Gracefully flush active download buffers, stop IPC, and save state.json on exit.
+        self.tray = None;
         self.rt.block_on(self.manager.shutdown());
     }
 }

@@ -13,6 +13,7 @@ tokio.workspace = true
 rfd.workspace = true
 arboard.workspace = true
 open.workspace = true
+tray-icon.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 chrono.workspace = true
