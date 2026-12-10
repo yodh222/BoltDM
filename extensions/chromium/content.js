@@ -5,9 +5,13 @@ const DOWNLOADABLE_EXTENSION = /\.(?:7z|apk|avi|bz2|deb|dmg|docx?|exe|flac|gif|g
 function downloadAnchorFromEvent(event) {
   if (event.button !== 0 || event.defaultPrevented) return null;
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return null;
-  const target = event.composedPath?.().find((node) => node instanceof HTMLAnchorElement)
-    || event.target?.closest?.("a[href]");
-  if (!(target instanceof HTMLAnchorElement)) return null;
+  // Do not use instanceof here: page and extension execution worlds can expose
+  // different DOM wrappers, especially in Opera. Tag/attribute inspection works
+  // reliably across those worlds.
+  const target = event.composedPath?.().find(
+    (node) => node?.nodeType === Node.ELEMENT_NODE && node.matches?.("a[href]")
+  ) || event.target?.parentElement?.closest?.("a[href]");
+  if (!target || target.tagName !== "A") return null;
   if (target.target && target.target !== "_self") return null;
   const href = target.href;
   if (!href || !/^https?:/i.test(href)) return null;
@@ -15,7 +19,7 @@ function downloadAnchorFromEvent(event) {
   return target;
 }
 
-document.addEventListener("click", (event) => {
+function interceptDownloadClick(event) {
   const anchor = downloadAnchorFromEvent(event);
   if (!anchor) return;
 
@@ -34,4 +38,9 @@ document.addEventListener("click", (event) => {
     // Preserve normal navigation when BoltDM is off, unavailable, or declines the URL.
     if (!response?.accepted) location.assign(anchor.href);
   }).catch(() => location.assign(anchor.href));
-}, true);
+}
+
+// Window is first in the capture path. Registering at document_start lets the
+// extension prevent navigation before page-level click handlers start a native
+// Chromium download (and before its Save As dialog can be created).
+window.addEventListener("click", interceptDownloadClick, true);
