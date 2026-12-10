@@ -418,7 +418,7 @@ impl AddDialogState {
                         ("Standard (4)", 4u8),
                         ("Fast (8)", 8u8),
                         ("Turbo (16)", 16u8),
-                        ("Maximum (32)", 32u8),
+                        ("Turbo+ (32)", 32u8),
                     ] {
                         let active = self.connections == conns;
                         let btn = if active {

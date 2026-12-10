@@ -155,7 +155,7 @@ pub fn show_inspector(
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let info = if dl.supports_range {
-                                        format!("{} fast connections", dl.active_workers.max(dl.segments.len()))
+                                        format!("{} connections · {} active", dl.connections, dl.active_workers)
                                     } else if dl.total_size.is_none() && dl.downloaded_bytes == 0 {
                                         "Waiting to start".to_string()
                                     } else {
@@ -171,6 +171,13 @@ pub fn show_inspector(
                         );
                         ui.add_space(6.0);
                         show_segment_map(ui, dl, palette, 46.0);
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            ui.colored_label(palette.accent, "● Active");
+                            ui.colored_label(palette.success, "● Complete");
+                            ui.colored_label(palette.warning, "● Paused");
+                            ui.colored_label(palette.danger, "● Problem");
+                        });
                         ui.add_space(6.0);
                         ui.allocate_ui_with_layout(
                             Vec2::new(ui.available_width(), 20.0),

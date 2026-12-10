@@ -159,6 +159,10 @@ fn default_ui_scale_percent() -> u16 {
 pub struct AppConfig {
     pub default_download_dir: PathBuf,
     pub default_connections: u8,
+    /// Uses the highest safe parallelism preset for new downloads. This does not
+    /// fabricate bandwidth; it helps when a server limits each connection.
+    #[serde(default)]
+    pub turbo_mode: bool,
     pub max_concurrent_downloads: usize,
     pub global_speed_limit_bps: u64,
     pub dark_mode: bool,
@@ -182,6 +186,7 @@ impl Default for AppConfig {
         Self {
             default_download_dir,
             default_connections: 8,
+            turbo_mode: false,
             max_concurrent_downloads: 3,
             global_speed_limit_bps: 0,
             dark_mode: true,
@@ -195,6 +200,9 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn sanitize(&mut self) {
+        if self.turbo_mode {
+            self.default_connections = 32;
+        }
         self.default_connections = self.default_connections.clamp(1, 32);
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 10);
         if self.ipc_port < 1024 {

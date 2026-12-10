@@ -124,9 +124,28 @@ impl SettingsDialogState {
 
                 // Card 3: Speed & Concurrency
                 section_card(ui, "Download Speed & Limits", palette, |ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.draft.turbo_mode,
+                            "Turbo mode — up to 32 connections for new downloads",
+                        )
+                        .changed()
+                        && self.draft.turbo_mode
+                    {
+                        self.draft.default_connections = 32;
+                        self.speed_limit_kbps_text = "0".to_string();
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Uses parallel connections when supported. Actual speed still depends on the server and your network.",
+                        )
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                    );
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("Default speed mode:");
-                        for (lbl, c) in [("Standard (4)", 4), ("Fast (8)", 8), ("Turbo (16)", 16), ("Max (32)", 32)] {
+                        for (lbl, c) in [("Standard (4)", 4), ("Fast (8)", 8), ("Turbo (16)", 16), ("Turbo+ (32)", 32)] {
                             let active = self.draft.default_connections == c;
                             let btn = if active {
                                 Button::new(RichText::new(lbl).strong().color(Color32::WHITE))
@@ -137,6 +156,7 @@ impl SettingsDialogState {
                             };
                             if ui.add(btn).clicked() {
                                 self.draft.default_connections = c;
+                                self.draft.turbo_mode = c == 32;
                             }
                         }
                     });
