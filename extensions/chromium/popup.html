@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>BoltDM Integration</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <div class="brand">BOLTDM</div>
+        <div class="subtitle">Native Rust Download Engine</div>
+      </div>
+      <div id="statusBadge" class="badge offline">Checking...</div>
+    </header>
+
+    <section class="stats-card">
+      <div class="stat">
+        <span class="stat-label">GLOBAL SPEED</span>
+        <span id="speedVal" class="stat-value">0 B/s</span>
+      </div>
+      <div class="stat right">
+        <span class="stat-label">ACTIVE</span>
+        <span id="activeVal" class="stat-value">0</span>
+      </div>
+    </section>
+
+    <section class="control-row">
+      <label for="enabledToggle" class="toggle-label">Auto-Capture Downloads</label>
+      <input id="enabledToggle" type="checkbox" checked />
+    </section>
+
+    <section class="control-row">
+      <label for="portInput" class="toggle-label">Local IPC Port</label>
+      <input id="portInput" type="number" min="1024" max="65535" value="16888" class="port-input" />
+    </section>
+
+    <section class="quick-add">
+      <input id="quickUrl" type="url" placeholder="Paste HTTP(S) URL to send to BoltDM..." />
+      <button id="sendBtn">Send</button>
+    </section>
+
+    <div id="feedback" class="feedback"></div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
