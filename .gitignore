@@ -1,5 +1,6 @@
 # Rust build outputs
 /target
+/dist
 Cargo.lock
 
 # Temporary download files
