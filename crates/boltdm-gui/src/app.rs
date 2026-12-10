@@ -6,7 +6,7 @@ use crate::views::settings::SettingsDialogState;
 use crate::views::sidebar::{show_sidebar, FilterCategory};
 use crate::views::toolbar::{show_toolbar, ToolbarAction};
 use crate::widgets::download_row::{show_download_row, RowAction};
-use boltdm_core::{DownloadId, DownloadManager, ManagerSnapshot};
+use boltdm_core::{DownloadId, DownloadManager, DownloadStatus, ManagerSnapshot};
 use chrono::{Duration as ChronoDuration, Utc};
 use egui::{Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
 use std::sync::mpsc;
@@ -25,7 +25,7 @@ pub struct BoltDmApp {
     snapshot_rx: watch::Receiver<ManagerSnapshot>,
     snapshot: ManagerSnapshot,
     palette: Palette,
-    applied_dark_mode: Option<bool>,
+    applied_theme_key: Option<(bool, u16)>,
     tray: Option<SystemTrayHandle>,
     allow_quit: bool,
     last_seen_browser_seq: u64,
@@ -52,7 +52,8 @@ impl BoltDmApp {
         let snapshot_rx = manager.subscribe();
         let snapshot = snapshot_rx.borrow().clone();
         let dark = snapshot.config.dark_mode;
-        let palette = apply_theme(&cc.egui_ctx, dark);
+        let scale = snapshot.config.ui_scale_percent;
+        let palette = apply_theme(&cc.egui_ctx, dark, scale);
         let tray = SystemTrayHandle::try_create(cc.egui_ctx.clone(), manager.clone());
 
         let add_dialog = AddDialogState::new(&snapshot.config);
@@ -65,7 +66,7 @@ impl BoltDmApp {
             snapshot_rx,
             snapshot,
             palette,
-            applied_dark_mode: Some(dark),
+            applied_theme_key: Some((dark, scale)),
             tray,
             allow_quit: false,
             last_seen_browser_seq,
@@ -113,13 +114,11 @@ impl BoltDmApp {
             }
         }
 
-        // Ctrl+Q cleanly quits even if minimize_to_tray is enabled.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
             self.allow_quit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        // Intercept window close button when minimize-to-tray is active.
         if ctx.input(|i| i.viewport().close_requested())
             && self.snapshot.config.minimize_to_tray
             && self.tray.is_some()
@@ -131,7 +130,6 @@ impl BoltDmApp {
     }
 
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
-        // Ctrl+N opens Add URL dialog
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
             self.add_dialog.open_with_url(
                 None,
@@ -142,14 +140,12 @@ impl BoltDmApp {
             );
         }
 
-        // Escape closes open dialogs
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.add_dialog.open = false;
             self.settings_dialog.open = false;
             self.delete_confirm_id = None;
         }
 
-        // Handle dropped .url files or text files containing an HTTP(S) URL
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             if let Some(path) = file.path {
@@ -175,8 +171,8 @@ impl BoltDmApp {
                 self.hashing_id = None;
                 self.hash_rx = None;
                 match res {
-                    Ok(_) => self.show_toast(ctx, "SHA-256 checksum computed", false),
-                    Err(e) => self.show_toast(ctx, format!("SHA-256 error: {e}"), true),
+                    Ok(_) => self.show_toast(ctx, "File checksum ready", false),
+                    Err(e) => self.show_toast(ctx, format!("Checksum error: {e}"), true),
                 }
             }
         }
@@ -200,45 +196,71 @@ impl BoltDmApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(400.0, 0.0))
+            .fixed_size(Vec2::new(460.0, 0.0))
             .show(ctx, |ui| {
-                ui.label(format!("Remove \"{filename}\" from BoltDM?"));
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let del_disk = Button::new(
-                            RichText::new("Remove & Delete File")
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(self.palette.danger);
-                        if ui.add(del_disk).clicked() {
-                            if let Err(e) = self.manager.remove(target_id, true) {
-                                self.show_toast(ctx, format!("Remove failed: {e}"), true);
-                            } else {
-                                if self.selected_id == Some(target_id) {
-                                    self.selected_id = None;
-                                }
-                                self.show_toast(ctx, "Removed download and deleted file", false);
-                            }
+                ui.label(
+                    RichText::new(format!("What would you like to do with \"{filename}\"?"))
+                        .size(15.0)
+                        .color(self.palette.text_primary),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "You can remove it only from BoltDM's list, or also delete the file from your computer.",
+                    )
+                    .size(13.5)
+                    .color(self.palette.text_secondary),
+                );
+                ui.add_space(16.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 38.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if ui
+                            .add(Button::new("Cancel").min_size(Vec2::new(84.0, 34.0)))
+                            .clicked()
+                        {
                             close = true;
                         }
-                        if ui.button("Remove from List").clicked() {
-                            if let Err(e) = self.manager.remove(target_id, false) {
-                                self.show_toast(ctx, format!("Remove failed: {e}"), true);
-                            } else {
-                                if self.selected_id == Some(target_id) {
-                                    self.selected_id = None;
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let del_disk = Button::new(
+                                RichText::new("Delete File")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(self.palette.danger_bg)
+                            .min_size(Vec2::new(104.0, 34.0));
+                            if ui.add(del_disk).clicked() {
+                                if let Err(e) = self.manager.remove(target_id, true) {
+                                    self.show_toast(ctx, format!("Remove failed: {e}"), true);
+                                } else {
+                                    if self.selected_id == Some(target_id) {
+                                        self.selected_id = None;
+                                    }
+                                    self.show_toast(ctx, "Removed and deleted file", false);
                                 }
-                                self.show_toast(ctx, "Removed from list", false);
+                                close = true;
                             }
-                            close = true;
-                        }
-                    });
-                });
+                            if ui
+                                .add(
+                                    Button::new("Remove from List Only")
+                                        .min_size(Vec2::new(158.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                if let Err(e) = self.manager.remove(target_id, false) {
+                                    self.show_toast(ctx, format!("Remove failed: {e}"), true);
+                                } else {
+                                    if self.selected_id == Some(target_id) {
+                                        self.selected_id = None;
+                                    }
+                                    self.show_toast(ctx, "Removed from list (file kept)", false);
+                                }
+                                close = true;
+                            }
+                        });
+                    },
+                );
             });
 
         if close {
@@ -259,23 +281,25 @@ impl eframe::App for BoltDmApp {
                 self.last_seen_browser_seq = self.snapshot.browser_capture_seq;
                 if let Some((cap_id, ref name)) = self.snapshot.last_browser_capture {
                     self.selected_id = Some(cap_id);
-                    let msg = format!("Captured from Browser: {name}");
+                    let msg = format!("Caught download from browser: {name}");
                     self.show_toast(ctx, msg, false);
                 }
             }
         }
 
-        // Keep theme synced with config.
-        if self.applied_dark_mode != Some(self.snapshot.config.dark_mode) {
-            self.palette = apply_theme(ctx, self.snapshot.config.dark_mode);
-            self.applied_dark_mode = Some(self.snapshot.config.dark_mode);
+        let theme_key = (
+            self.snapshot.config.dark_mode,
+            self.snapshot.config.ui_scale_percent,
+        );
+        if self.applied_theme_key != Some(theme_key) {
+            self.palette = apply_theme(ctx, theme_key.0, theme_key.1);
+            self.applied_theme_key = Some(theme_key);
         }
 
         self.handle_tray_and_close(ctx);
         self.handle_shortcuts_and_drops(ctx);
         self.poll_background_results(ctx);
 
-        // Expire toast if needed
         if let Some(ref toast) = self.toast {
             if Instant::now() >= toast.expires_at {
                 self.toast = None;
@@ -284,20 +308,21 @@ impl eframe::App for BoltDmApp {
 
         let palette = self.palette;
 
-        // Top Toolbar
+        // A compact command bar keeps download content as the visual priority.
         egui::TopBottomPanel::top("toolbar")
-            .exact_height(50.0)
+            .exact_height(54.0)
             .frame(
                 Frame::new()
                     .fill(palette.bg_sidebar)
                     .stroke(Stroke::new(1.0_f32, palette.border))
-                    .inner_margin(Margin::symmetric(14, 8)),
+                    .inner_margin(Margin::symmetric(16, 9)),
             )
             .show(ctx, |ui| {
                 if let Some(action) = show_toolbar(
                     ui,
                     &mut self.search_query,
                     self.snapshot.config.dark_mode,
+                    self.snapshot.config.ui_scale_percent,
                     &palette,
                 ) {
                     match action {
@@ -312,7 +337,7 @@ impl eframe::App for BoltDmApp {
                         }
                         ToolbarAction::ResumeAll => {
                             self.manager.resume_all();
-                            self.show_toast(ctx, "Resumed all downloads", false);
+                            self.show_toast(ctx, "Started all paused downloads", false);
                         }
                         ToolbarAction::PauseAll => {
                             self.manager.pause_all();
@@ -320,7 +345,7 @@ impl eframe::App for BoltDmApp {
                         }
                         ToolbarAction::ClearCompleted => {
                             self.manager.clear_completed();
-                            self.show_toast(ctx, "Cleared completed entries", false);
+                            self.show_toast(ctx, "Cleared finished items from list", false);
                         }
                         ToolbarAction::ToggleTheme => {
                             let mut cfg = self.snapshot.config.clone();
@@ -334,21 +359,21 @@ impl eframe::App for BoltDmApp {
                 }
             });
 
-        // Left Sidebar
+        // Navigation stays quiet, leaving the active download as the focal point.
         egui::SidePanel::left("sidebar")
-            .exact_width(210.0)
+            .exact_width(220.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(palette.bg_sidebar)
                     .stroke(Stroke::new(1.0_f32, palette.border))
-                    .inner_margin(Margin::same(10)),
+                    .inner_margin(Margin::same(14)),
             )
             .show(ctx, |ui| {
                 show_sidebar(ui, &self.snapshot, &mut self.filter, &palette);
             });
 
-        // Bottom Inspector Panel (when a download is selected)
+        // Bottom Details Panel (when a file is selected)
         let selected_dl = self
             .selected_id
             .and_then(|id| self.snapshot.downloads.iter().find(|d| d.id == id))
@@ -360,29 +385,25 @@ impl eframe::App for BoltDmApp {
                 .frame(
                     Frame::new()
                         .fill(palette.bg_canvas)
-                        .inner_margin(Margin::symmetric(12, 8)),
+                    .inner_margin(Margin::symmetric(18, 12)),
                 )
                 .show(ctx, |ui| {
                     let hashing = self.hashing_id == Some(dl.id);
-                    if let Some(act) = show_inspector(
-                        ui,
-                        &dl,
-                        &mut self.expected_sha256,
-                        hashing,
-                        &palette,
-                    ) {
+                    if let Some(act) =
+                        show_inspector(ui, &dl, &mut self.expected_sha256, hashing, &palette)
+                    {
                         match act {
                             InspectorAction::Close => self.selected_id = None,
                             InspectorAction::OpenFile(_) => open_downloaded_file(&dl.dest_path),
                             InspectorAction::OpenFolder(_) => reveal_in_folder(&dl.dest_path),
                             InspectorAction::CopyUrl(_) => {
                                 copy_to_clipboard(&dl.final_url);
-                                self.show_toast(ctx, "Copied download URL", false);
+                                self.show_toast(ctx, "Download link copied", false);
                             }
                             InspectorAction::CopySha256(_) => {
                                 if let Some(ref hash) = dl.sha256 {
                                     copy_to_clipboard(hash);
-                                    self.show_toast(ctx, "Copied SHA-256 hash", false);
+                                    self.show_toast(ctx, "SHA-256 hash copied", false);
                                 }
                             }
                             InspectorAction::StartNow(id) => {
@@ -396,7 +417,7 @@ impl eframe::App for BoltDmApp {
                             }
                             InspectorAction::ClearSchedule(id) => {
                                 let _ = self.manager.set_schedule(id, None);
-                                self.show_toast(ctx, "Schedule cleared", false);
+                                self.show_toast(ctx, "Schedule cancelled", false);
                             }
                             InspectorAction::VerifySha256(id) => {
                                 self.hashing_id = Some(id);
@@ -420,10 +441,10 @@ impl eframe::App for BoltDmApp {
             .frame(
                 Frame::new()
                     .fill(palette.bg_canvas)
-                    .inner_margin(Margin::same(12)),
+                    .inner_margin(Margin::same(18)),
             )
             .show(ctx, |ui| {
-                // Optional toast banner
+                // Friendly toast feedback banner
                 if let Some(ref toast) = self.toast {
                     let stroke_col = if toast.is_error {
                         palette.danger
@@ -432,14 +453,19 @@ impl eframe::App for BoltDmApp {
                     };
                     Frame::new()
                         .fill(palette.bg_card)
-                        .stroke(Stroke::new(1.0_f32, stroke_col))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 6))
+                        .stroke(Stroke::new(1.5_f32, stroke_col))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(14, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(&toast.text).small().color(stroke_col));
+                            ui.label(
+                                RichText::new(&toast.text)
+                                    .size(14.0)
+                                    .strong()
+                                    .color(stroke_col),
+                            );
                         });
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                 }
 
                 let query = self.search_query.trim().to_ascii_lowercase();
@@ -456,41 +482,81 @@ impl eframe::App for BoltDmApp {
                     .cloned()
                     .collect();
 
+                let non_completed_count = filtered
+                    .iter()
+                    .filter(|d| d.status != DownloadStatus::Completed)
+                    .count();
+                let show_priority = non_completed_count > 1;
+
                 if filtered.is_empty() {
+                    // Warm, beginner-friendly empty state with simple 3-step guide
                     ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(60.0);
-                            ui.label(
-                                RichText::new("No downloads here yet")
-                                    .strong()
-                                    .size(18.0)
-                                    .color(palette.text_primary),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "Press Ctrl+N, click '+ Add URL', or trigger a download in Chrome/Edge with the BoltDM extension.",
-                                )
-                                .color(palette.text_secondary),
-                            );
-                            ui.add_space(14.0);
-                            let cta = Button::new(
-                                RichText::new("+ Add Download URL")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(palette.accent)
-                            .min_size(Vec2::new(160.0, 34.0));
-                            if ui.add(cta).clicked() {
-                                self.add_dialog.open_with_url(
-                                    None,
-                                    &self.snapshot.config,
-                                    &self.manager,
-                                    &self.rt,
-                                    ctx,
-                                );
-                            }
-                        });
+                        Frame::new()
+                            .fill(palette.bg_card)
+                            .stroke(Stroke::new(1.0_f32, palette.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(Margin::same(28))
+                            .show(ui, |ui| {
+                                ui.set_max_width(480.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("Ready to Download")
+                                            .strong()
+                                            .size(22.0)
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Follow 3 easy steps to download any file at full speed:",
+                                        )
+                                        .size(14.5)
+                                        .color(palette.text_secondary),
+                                    );
+                                    ui.add_space(14.0);
+                                });
+
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("1. Copy a download link from your browser.")
+                                            .size(14.5)
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("2. Click the blue '+ New Download' button below (or press Ctrl+N).")
+                                            .size(14.5)
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("3. Click 'Start Download' — you can pause and resume anytime.")
+                                            .size(14.5)
+                                            .color(palette.text_primary),
+                                    );
+                                });
+
+                                ui.add_space(20.0);
+                                ui.vertical_centered(|ui| {
+                                    let cta = Button::new(
+                                        RichText::new("+ New Download")
+                                            .size(15.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(palette.accent_bg)
+                                    .min_size(Vec2::new(190.0, 42.0));
+                                    if ui.add(cta).clicked() {
+                                        self.add_dialog.open_with_url(
+                                            None,
+                                            &self.snapshot.config,
+                                            &self.manager,
+                                            &self.rt,
+                                            ctx,
+                                        );
+                                    }
+                                });
+                            });
                     });
                 } else {
                     egui::ScrollArea::vertical()
@@ -498,19 +564,25 @@ impl eframe::App for BoltDmApp {
                         .show(ui, |ui| {
                             for dl in &filtered {
                                 let is_sel = self.selected_id == Some(dl.id);
-                                if let Some(act) = show_download_row(ui, dl, is_sel, &palette) {
+                                if let Some(act) =
+                                    show_download_row(ui, dl, is_sel, show_priority, &palette)
+                                {
                                     match act {
                                         RowAction::Select(id) => {
-                                            if self.selected_id != Some(id) {
+                                            if self.selected_id == Some(id) {
+                                                self.selected_id = None;
+                                            } else {
                                                 self.selected_id = Some(id);
                                                 self.expected_sha256.clear();
                                             }
                                         }
                                         RowAction::Pause(id) => {
                                             let _ = self.manager.pause(id);
+                                            self.show_toast(ctx, "Download paused", false);
                                         }
                                         RowAction::Resume(id) => {
                                             let _ = self.manager.resume(id);
+                                            self.show_toast(ctx, "Download resumed", false);
                                         }
                                         RowAction::OpenFile(_) => {
                                             open_downloaded_file(&dl.dest_path);
@@ -529,7 +601,7 @@ impl eframe::App for BoltDmApp {
                                         }
                                     }
                                 }
-                                ui.add_space(6.0);
+                                ui.add_space(10.0);
                             }
                         });
                 }
@@ -545,10 +617,10 @@ impl eframe::App for BoltDmApp {
                     Ok(id) => {
                         self.selected_id = Some(id);
                         self.expected_sha256.clear();
-                        self.show_toast(ctx, "Download added", false);
+                        self.show_toast(ctx, "Download added!", false);
                     }
                     Err(e) => {
-                        self.show_toast(ctx, format!("Failed to add download: {e}"), true);
+                        self.show_toast(ctx, format!("Could not add download: {e}"), true);
                     }
                 },
                 AddDialogSubmit::Batch {
@@ -571,7 +643,7 @@ impl eframe::App for BoltDmApp {
                     if let Some(Ok(first_id)) = results.into_iter().find(|r| r.is_ok()) {
                         self.selected_id = Some(first_id);
                     }
-                    self.show_toast(ctx, format!("Added {ok_count} batch download(s)"), false);
+                    self.show_toast(ctx, format!("Added {ok_count} downloads!"), false);
                 }
             }
         }
@@ -581,14 +653,13 @@ impl eframe::App for BoltDmApp {
                 .show(ctx, self.snapshot.ipc_listening_port, &palette)
         {
             self.manager.update_config(new_cfg);
-            self.show_toast(ctx, "Settings saved", false);
+            self.show_toast(ctx, "Settings saved!", false);
         }
 
         self.render_delete_modal(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Gracefully flush active download buffers, stop IPC, and save state.json on exit.
         self.tray = None;
         self.rt.block_on(self.manager.shutdown());
     }

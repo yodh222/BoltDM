@@ -34,10 +34,10 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("BoltDM — Rust Native Download Manager")
+            .with_title("BoltDM — Fast File Downloader")
             .with_icon(std::sync::Arc::new(build_viewport_icon()))
-            .with_inner_size([1140.0, 720.0])
-            .with_min_inner_size([880.0, 560.0]),
+            .with_inner_size([1200.0, 760.0])
+            .with_min_inner_size([960.0, 600.0]),
         ..Default::default()
     };
 

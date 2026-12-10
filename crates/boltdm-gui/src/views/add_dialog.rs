@@ -108,7 +108,7 @@ impl AddDialogState {
     ) {
         let trimmed = self.url.trim().to_string();
         if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-            self.probe_error = Some("Enter a valid http:// or https:// URL".to_string());
+            self.probe_error = Some("Please paste a link starting with http:// or https://".to_string());
             self.probe_result = None;
             return;
         }
@@ -156,7 +156,6 @@ impl AddDialogState {
         }
     }
 
-    /// Render the modal dialog. Returns `Some(AddDialogSubmit)` if the user submitted.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -172,77 +171,94 @@ impl AddDialogState {
         let mut submitted: Option<AddDialogSubmit> = None;
         let mut should_close = false;
 
-        egui::Window::new("Add New Download")
+        egui::Window::new("New Download")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(560.0, 0.0))
+            .fixed_size(Vec2::new(620.0, 0.0))
             .show(ctx, |ui| {
-                // Mode tabs: Single URL vs Batch URLs
+                // Friendly mode tabs
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.mode, AddMode::Single, "Single URL");
-                    ui.selectable_value(&mut self.mode, AddMode::Batch, "Batch URLs (Multi-line)");
+                    ui.selectable_value(&mut self.mode, AddMode::Single, "One File");
+                    ui.selectable_value(&mut self.mode, AddMode::Batch, "Multiple Links (Batch)");
                 });
                 ui.separator();
-                ui.add_space(4.0);
+                ui.add_space(6.0);
 
                 match self.mode {
                     AddMode::Single => {
                         ui.label(
-                            RichText::new("Download URL")
+                            RichText::new("1. Paste your download link")
                                 .strong()
+                                .size(15.0)
                                 .color(palette.text_primary),
                         );
-                        ui.horizontal(|ui| {
-                            let url_edit = ui.add_sized(
-                                Vec2::new(405.0, 28.0),
-                                TextEdit::singleline(&mut self.url)
-                                    .hint_text("https://example.com/file.zip"),
-                            );
-                            // Auto-probe when a valid HTTP(S) URL is pasted via Ctrl+V!
-                            if url_edit.changed() {
-                                let t = self.url.trim();
-                                if (t.starts_with("http://") || t.starts_with("https://"))
-                                    && t.len() > 12
-                                    && t != self.last_probed_url
-                                    && !self.probing
+                        ui.add_space(4.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 36.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let url_w = (ui.available_width() - 200.0).max(240.0);
+                                let url_edit = ui.add_sized(
+                                    Vec2::new(url_w, 34.0),
+                                    TextEdit::singleline(&mut self.url)
+                                        .hint_text("https://example.com/file.zip")
+                                        .margin(Margin::symmetric(10, 7))
+                                        .vertical_align(Align::Center),
+                                );
+                                if url_edit.changed() {
+                                    let t = self.url.trim();
+                                    if (t.starts_with("http://") || t.starts_with("https://"))
+                                        && t.len() > 12
+                                        && t != self.last_probed_url
+                                        && !self.probing
+                                    {
+                                        self.filename.clear();
+                                        self.trigger_probe(manager, rt, ctx);
+                                    }
+                                }
+                                if url_edit.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
-                                    self.filename.clear();
                                     self.trigger_probe(manager, rt, ctx);
                                 }
-                            }
-                            if url_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                self.trigger_probe(manager, rt, ctx);
-                            }
 
-                            if ui.button("Paste").clicked() {
-                                if let Some(clip) = try_read_clipboard_text() {
-                                    self.url = clip.trim().to_string();
-                                    self.filename.clear();
+                                if ui
+                                    .add(Button::new("Paste").min_size(Vec2::new(82.0, 34.0)))
+                                    .clicked()
+                                {
+                                    if let Some(clip) = try_read_clipboard_text() {
+                                        self.url = clip.trim().to_string();
+                                        self.filename.clear();
+                                        self.trigger_probe(manager, rt, ctx);
+                                    }
+                                }
+
+                                let check_btn = ui.add_enabled(
+                                    !self.probing,
+                                    Button::new("Check File").min_size(Vec2::new(98.0, 34.0)),
+                                );
+                                if check_btn.clicked() {
                                     self.trigger_probe(manager, rt, ctx);
                                 }
-                            }
+                            },
+                        );
 
-                            let probe_btn = ui.add_enabled(!self.probing, Button::new("Probe"));
-                            if probe_btn.clicked() {
-                                self.trigger_probe(manager, rt, ctx);
-                            }
-                        });
+                        ui.add_space(8.0);
 
-                        ui.add_space(6.0);
-
-                        // Probe status banner
+                        // Friendly File Check Status Box
                         if self.probing {
                             Frame::new()
                                 .fill(palette.bg_input)
                                 .stroke(Stroke::new(1.0_f32, palette.border))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 8))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 10))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
                                         ui.label(
-                                            RichText::new("Probing remote server metadata...")
+                                            RichText::new("Checking file name and size...")
+                                                .size(14.0)
                                                 .color(palette.text_secondary),
                                         );
                                     });
@@ -250,30 +266,35 @@ impl AddDialogState {
                         } else if let Some(ref p) = self.probe_result {
                             Frame::new()
                                 .fill(palette.bg_input)
-                                .stroke(Stroke::new(1.0_f32, palette.success.linear_multiply(0.55)))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 8))
+                                .stroke(Stroke::new(1.2_f32, palette.success.linear_multiply(0.7)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 10))
                                 .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         let size_txt = p
                                             .total_size
                                             .map(format_bytes)
                                             .unwrap_or_else(|| "Unknown size".to_string());
                                         ui.label(
-                                            RichText::new(format!("Size: {size_txt}"))
+                                            RichText::new(format!("File Size: {size_txt}"))
                                                 .strong()
+                                                .size(14.0)
                                                 .color(palette.text_primary),
                                         );
-                                        ui.label(RichText::new("•").color(palette.text_secondary));
+                                        ui.label(RichText::new("|").color(palette.border_strong));
                                         if p.supports_range {
                                             ui.label(
-                                                RichText::new("Multi-Segment Resume Supported")
-                                                    .strong()
-                                                    .color(palette.success),
+                                                RichText::new(
+                                                    "Turbo Download Ready (Pause & Resume Safe)",
+                                                )
+                                                .strong()
+                                                .size(14.0)
+                                                .color(palette.success),
                                             );
                                         } else {
                                             ui.label(
-                                                RichText::new("Single-Stream Only (No Range)")
+                                                RichText::new("Standard Download (Single Stream)")
+                                                    .size(14.0)
                                                     .color(palette.warning),
                                             );
                                         }
@@ -282,134 +303,197 @@ impl AddDialogState {
                         } else if let Some(ref err) = self.probe_error {
                             Frame::new()
                                 .fill(palette.bg_input)
-                                .stroke(Stroke::new(1.0_f32, palette.danger.linear_multiply(0.6)))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 8))
+                                .stroke(Stroke::new(1.2_f32, palette.danger.linear_multiply(0.7)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 10))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new(format!("Probe note: {err}"))
-                                            .small()
+                                        RichText::new(format!("Could not pre-check file: {err}"))
+                                            .size(13.5)
                                             .color(palette.danger),
                                     );
                                 });
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
 
-                        ui.label(RichText::new("File Name (optional)").strong());
+                        ui.label(
+                            RichText::new("File Name (auto-filled, you can rename it)")
+                                .size(14.0)
+                                .color(palette.text_secondary),
+                        );
                         ui.add_sized(
-                            Vec2::new(ui.available_width(), 28.0),
+                            Vec2::new(ui.available_width(), 34.0),
                             TextEdit::singleline(&mut self.filename)
-                                .hint_text("Auto-detected from server"),
+                                .hint_text("Automatically detected from link")
+                                .margin(Margin::symmetric(10, 7))
+                                .vertical_align(Align::Center),
                         );
                     }
                     AddMode::Batch => {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Download URLs (one HTTP/HTTPS URL per line)")
-                                    .strong(),
+                                RichText::new("1. Paste multiple links (one per line)")
+                                    .strong()
+                                    .size(15.0),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Paste Clipboard").clicked() {
+                                if ui
+                                    .add(Button::new("Paste from Clipboard").min_size(Vec2::new(0.0, 30.0)))
+                                    .clicked()
+                                {
                                     if let Some(clip) = try_read_clipboard_text() {
                                         self.batch_urls_text = clip;
                                     }
                                 }
                             });
                         });
+                        ui.add_space(4.0);
                         ui.add_sized(
-                            Vec2::new(ui.available_width(), 104.0),
-                            TextEdit::multiline(&mut self.batch_urls_text)
-                                .hint_text("https://example.com/file1.zip\nhttps://example.com/file2.iso"),
+                            Vec2::new(ui.available_width(), 116.0),
+                            TextEdit::multiline(&mut self.batch_urls_text).hint_text(
+                                "https://example.com/file1.zip\nhttps://example.com/file2.iso",
+                            ),
                         );
                         let valid_count = parse_batch_urls(&self.batch_urls_text).len();
                         ui.label(
-                            RichText::new(format!("{valid_count} valid URL(s) detected"))
-                                .small()
-                                .color(palette.text_secondary),
+                            RichText::new(format!("{valid_count} valid download link(s) found"))
+                                .size(13.5)
+                                .color(palette.accent),
                         );
                     }
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(12.0);
 
-                // Save folder
-                ui.label(RichText::new("Save To").strong());
-                ui.horizontal(|ui| {
-                    let mut dir_str = self.save_dir.to_string_lossy().to_string();
-                    let resp = ui.add_sized(
-                        Vec2::new(455.0, 28.0),
-                        TextEdit::singleline(&mut dir_str),
-                    );
-                    if resp.changed() {
-                        self.save_dir = PathBuf::from(dir_str);
-                    }
-                    if ui.button("Browse...").clicked() {
-                        if let Some(picked) = rfd::FileDialog::new()
-                            .set_directory(&self.save_dir)
-                            .pick_folder()
-                        {
-                            self.save_dir = picked;
-                        }
-                    }
-                });
-
-                ui.add_space(8.0);
-
-                // Connections slider
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Parallel Connections:").strong());
-                    ui.add(egui::Slider::new(&mut self.connections, 1..=32).text("segments"));
-                });
-
-                ui.add_space(6.0);
-
-                // Schedule controls
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.schedule_enabled, "Schedule start later");
-                    if self.schedule_enabled {
-                        ui.add(
-                            egui::DragValue::new(&mut self.schedule_delay_mins)
-                                .range(1..=1440)
-                                .suffix(" min"),
+                // Step 2: Save Location
+                ui.label(
+                    RichText::new("2. Where to save the file")
+                        .strong()
+                        .size(15.0)
+                        .color(palette.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 36.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let mut dir_str = self.save_dir.to_string_lossy().to_string();
+                        let dir_w = (ui.available_width() - 140.0).max(240.0);
+                        let resp = ui.add_sized(
+                            Vec2::new(dir_w, 34.0),
+                            TextEdit::singleline(&mut dir_str)
+                                .margin(Margin::symmetric(10, 7))
+                                .vertical_align(Align::Center),
                         );
-                        for (lbl, mins) in [("5m", 5), ("15m", 15), ("30m", 30), ("1h", 60), ("2h", 120)] {
-                            if ui.small_button(lbl).clicked() {
-                                self.schedule_delay_mins = mins;
+                        if resp.changed() {
+                            self.save_dir = PathBuf::from(dir_str);
+                        }
+                        if ui
+                            .add(Button::new("Choose Folder...").min_size(Vec2::new(130.0, 34.0)))
+                            .clicked()
+                        {
+                            if let Some(picked) = rfd::FileDialog::new()
+                                .set_directory(&self.save_dir)
+                                .pick_folder()
+                            {
+                                self.save_dir = picked;
                             }
                         }
+                    },
+                );
+
+                ui.add_space(12.0);
+
+                // Step 3: Simple Speed Mode selector (beginners don't need to guess segment numbers!)
+                ui.label(
+                    RichText::new("3. Download Speed Mode")
+                        .strong()
+                        .size(15.0)
+                        .color(palette.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for (label, conns) in [
+                        ("Standard (4)", 4u8),
+                        ("Fast (8)", 8u8),
+                        ("Turbo (16)", 16u8),
+                        ("Maximum (32)", 32u8),
+                    ] {
+                        let active = self.connections == conns;
+                        let btn = if active {
+                            Button::new(RichText::new(label).strong().color(Color32::WHITE))
+                                .fill(palette.accent_bg)
+                                .min_size(Vec2::new(0.0, 32.0))
+                        } else {
+                            Button::new(label).min_size(Vec2::new(0.0, 32.0))
+                        };
+                        if ui.add(btn).clicked() {
+                            self.connections = conns;
+                        }
                     }
                 });
 
-                ui.add_space(4.0);
-
-                // Collapsible custom HTTP headers (for protected / authenticated links)
-                egui::CollapsingHeader::new("Advanced Headers (Referer / Cookie)")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Referer:");
-                            ui.add_sized(
-                                Vec2::new(ui.available_width(), 24.0),
-                                TextEdit::singleline(&mut self.referer)
-                                    .hint_text("https://origin-site.com/page"),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Cookie: ");
-                            ui.add_sized(
-                                Vec2::new(ui.available_width(), 24.0),
-                                TextEdit::singleline(&mut self.cookie)
-                                    .hint_text("session=...; token=..."),
-                            );
-                        });
-                    });
-
-                ui.add_space(10.0);
-                ui.separator();
                 ui.add_space(8.0);
 
-                // Footer buttons
+                // Collapsible Advanced Options (Schedule + Custom Connections + Custom Headers)
+                egui::CollapsingHeader::new(
+                    RichText::new("More Options (Schedule Later / Custom Headers)")
+                        .size(13.5)
+                        .color(palette.text_secondary),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Exact connections:");
+                        ui.add(egui::Slider::new(&mut self.connections, 1..=32));
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.schedule_enabled, "Start later automatically:");
+                        if self.schedule_enabled {
+                            ui.add(
+                                egui::DragValue::new(&mut self.schedule_delay_mins)
+                                    .range(1..=1440)
+                                    .suffix(" min"),
+                            );
+                            for (lbl, mins) in [("5m", 5), ("15m", 15), ("30m", 30), ("1h", 60)] {
+                                if ui.small_button(lbl).clicked() {
+                                    self.schedule_delay_mins = mins;
+                                }
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    egui::Grid::new("add_dialog_headers_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(8.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label("Referer (optional):");
+                            ui.add_sized(
+                                Vec2::new(400.0, 28.0),
+                                TextEdit::singleline(&mut self.referer)
+                                    .hint_text("https://website.com/page"),
+                            );
+                            ui.end_row();
+
+                            ui.label("Cookie (optional):");
+                            ui.add_sized(
+                                Vec2::new(400.0, 28.0),
+                                TextEdit::singleline(&mut self.cookie)
+                                    .hint_text("session=..."),
+                            );
+                            ui.end_row();
+                        });
+                });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // Footer action buttons (large, clear, well-spaced)
                 let can_submit = match self.mode {
                     AddMode::Single => {
                         self.url.trim().starts_with("http://")
@@ -418,43 +502,55 @@ impl AddDialogState {
                     AddMode::Batch => !parse_batch_urls(&self.batch_urls_text).is_empty(),
                 };
 
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        should_close = true;
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let primary_label = if self.schedule_enabled {
-                            format!("Schedule (+{}m)", self.schedule_delay_mins)
-                        } else if self.mode == AddMode::Batch {
-                            "Start Batch".to_string()
-                        } else {
-                            "Start Download".to_string()
-                        };
-
-                        let start_btn =
-                            Button::new(RichText::new(primary_label).strong().color(Color32::WHITE))
-                                .fill(palette.accent)
-                                .min_size(Vec2::new(130.0, 30.0));
-
-                        if ui.add_enabled(can_submit, start_btn).clicked() {
-                            submitted = Some(self.build_submit(true));
-                            should_close = true;
-                        }
-
-                        if !self.schedule_enabled
-                            && ui
-                                .add_enabled(
-                                    can_submit,
-                                    Button::new("Add Paused").min_size(Vec2::new(0.0, 30.0)),
-                                )
-                                .clicked()
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 38.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if ui
+                            .add(Button::new("Cancel").min_size(Vec2::new(88.0, 36.0)))
+                            .clicked()
                         {
-                            submitted = Some(self.build_submit(false));
                             should_close = true;
                         }
-                    });
-                });
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let primary_label = if self.schedule_enabled {
+                                format!("Schedule (+{} min)", self.schedule_delay_mins)
+                            } else if self.mode == AddMode::Batch {
+                                "Start All Downloads".to_string()
+                            } else {
+                                "Start Download".to_string()
+                            };
+
+                            let start_btn = Button::new(
+                                RichText::new(primary_label)
+                                    .size(14.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(palette.accent_bg)
+                            .min_size(Vec2::new(150.0, 36.0));
+
+                            if ui.add_enabled(can_submit, start_btn).clicked() {
+                                submitted = Some(self.build_submit(true));
+                                should_close = true;
+                            }
+
+                            if !self.schedule_enabled
+                                && ui
+                                    .add_enabled(
+                                        can_submit,
+                                        Button::new("Save as Paused")
+                                            .min_size(Vec2::new(124.0, 36.0)),
+                                    )
+                                    .clicked()
+                            {
+                                submitted = Some(self.build_submit(false));
+                                should_close = true;
+                            }
+                        });
+                    },
+                );
             });
 
         if should_close {

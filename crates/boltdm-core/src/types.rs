@@ -151,6 +151,10 @@ fn default_minimize_to_tray() -> bool {
     true
 }
 
+fn default_ui_scale_percent() -> u16 {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub default_download_dir: PathBuf,
@@ -164,6 +168,8 @@ pub struct AppConfig {
     pub ipc_port: u16,
     #[serde(default = "default_minimize_to_tray")]
     pub minimize_to_tray: bool,
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u16,
 }
 
 impl Default for AppConfig {
@@ -182,6 +188,7 @@ impl Default for AppConfig {
             ipc_enabled: default_ipc_enabled(),
             ipc_port: default_ipc_port(),
             minimize_to_tray: default_minimize_to_tray(),
+            ui_scale_percent: default_ui_scale_percent(),
         }
     }
 }
@@ -193,6 +200,7 @@ impl AppConfig {
         if self.ipc_port < 1024 {
             self.ipc_port = default_ipc_port();
         }
+        self.ui_scale_percent = self.ui_scale_percent.clamp(90, 140);
     }
 }
 
