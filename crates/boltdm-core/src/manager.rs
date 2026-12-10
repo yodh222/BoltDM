@@ -488,7 +488,10 @@ impl DownloadManager {
                 _ => (DownloadStatus::Paused, None),
             };
 
-            if req.source.as_deref() == Some("browser") {
+            if matches!(
+                req.source.as_deref(),
+                Some("browser") | Some("browser-confirm")
+            ) {
                 state.browser_capture_seq = state.browser_capture_seq.wrapping_add(1);
                 state.last_browser_capture = Some((id, final_filename.clone()));
             }

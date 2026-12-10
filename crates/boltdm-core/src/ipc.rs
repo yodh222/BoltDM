@@ -23,6 +23,8 @@ pub struct IpcAddDownloadPayload {
     #[serde(default = "default_true")]
     pub start_immediately: bool,
     #[serde(default)]
+    pub confirm_before_start: bool,
+    #[serde(default)]
     pub referer: Option<String>,
     #[serde(default)]
     pub cookies: Option<String>,
@@ -226,7 +228,14 @@ async fn handle_connection(mut stream: TcpStream, manager: DownloadManager) -> R
                         probe: None,
                         custom_headers: headers,
                         scheduled_at: None,
-                        source: Some("browser".to_string()),
+                        source: Some(
+                            if payload.confirm_before_start {
+                                "browser-confirm"
+                            } else {
+                                "browser"
+                            }
+                            .to_string(),
+                        ),
                     };
 
                     match manager.add_download(req) {

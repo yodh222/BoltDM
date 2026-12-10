@@ -76,7 +76,11 @@ document.addEventListener("DOMContentLoaded", async () => {
           "Content-Type": "application/json",
           "X-BoltDM-Client": "chromium-popup"
         },
-        body: JSON.stringify({ url, start_immediately: true })
+        body: JSON.stringify({
+          url,
+          start_immediately: false,
+          confirm_before_start: true
+        })
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       quickUrl.value = "";

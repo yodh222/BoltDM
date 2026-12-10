@@ -36,7 +36,7 @@ async function getCookieHeaderForUrl(url) {
   }
 }
 
-async function sendToBoltDm({ url, filename, referer, port }) {
+async function sendToBoltDm({ url, filename, referer, port, confirm = true }) {
   const cookies = await getCookieHeaderForUrl(url);
   const payload = {
     url,
@@ -44,7 +44,10 @@ async function sendToBoltDm({ url, filename, referer, port }) {
     referer: referer || null,
     cookies: cookies || null,
     user_agent: navigator.userAgent,
-    start_immediately: true
+    // BoltDM opens its own confirmation dialog so the user can set the file
+    // name, destination and Turbo preset before any bytes are requested.
+    start_immediately: !confirm,
+    confirm_before_start: confirm
   };
 
   const res = await fetch(`http://127.0.0.1:${port}/api/downloads`, {

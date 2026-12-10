@@ -25,6 +25,21 @@ Automatically intercepts downloads in Chrome, Microsoft Edge, Brave, Opera, and 
 2. Download any HTTP(S) file, or right-click a link and select **Download with BoltDM**.
 3. Confirm that it appears in the BoltDM desktop app.
 
+### Avoiding the browser Save As dialog
+
+BoltDM now opens its own **New Download** confirmation window, where the filename,
+folder, and Turbo preset can be selected. Chromium reports a new download only after
+its native download flow begins, so an already-open browser **Save As** dialog cannot
+be dismissed by an extension. To use BoltDM's confirmation window exclusively, turn
+off the browser setting **Ask where to save each file before downloading**:
+
+- Chrome / Brave: open `chrome://settings/downloads`.
+- Microsoft Edge: open `edge://settings/downloads`.
+
+Leave the BoltDM extension's **Auto-Capture Downloads** enabled. Future downloads
+will be cancelled immediately after the browser creates them and handed to BoltDM's
+own confirmation dialog.
+
 For maximum legitimate throughput, enable **Turbo mode** in the desktop app's
 **Settings** before creating the download. Browser downloads inherit the desktop
 default because the extension leaves the connection count unset.

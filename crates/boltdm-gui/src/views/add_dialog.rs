@@ -1,5 +1,5 @@
 use crate::theme::{format_bytes, Palette};
-use boltdm_core::{AddDownloadRequest, AppConfig, DownloadManager, ProbeResult};
+use boltdm_core::{AddDownloadRequest, AppConfig, DownloadManager, DownloadSnapshot, ProbeResult};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use egui::{
     Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextEdit, Vec2,
@@ -43,6 +43,7 @@ pub struct AddDialogState {
     pub probe_result: Option<ProbeResult>,
     pub probe_error: Option<String>,
     probe_rx: Option<mpsc::Receiver<Result<ProbeResult, String>>>,
+    source: Option<String>,
 }
 
 impl AddDialogState {
@@ -64,6 +65,7 @@ impl AddDialogState {
             probe_result: None,
             probe_error: None,
             probe_rx: None,
+            source: None,
         }
     }
 
@@ -90,6 +92,7 @@ impl AddDialogState {
         self.probing = false;
         self.probe_rx = None;
         self.last_probed_url.clear();
+        self.source = None;
 
         let candidate = initial_url.or_else(try_read_clipboard_url);
         if let Some(u) = candidate {
@@ -98,6 +101,34 @@ impl AddDialogState {
         } else {
             self.url.clear();
         }
+    }
+
+    /// Opens the standard confirmation dialog for a browser handoff. The same
+    /// controls are used for manually added downloads, so destination, filename
+    /// and connection mode are always chosen in one place.
+    pub fn open_from_browser(
+        &mut self,
+        download: &DownloadSnapshot,
+        config: &AppConfig,
+        manager: &DownloadManager,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+    ) {
+        self.open_with_url(Some(download.final_url.clone()), config, manager, rt, ctx);
+        self.filename = download.filename.clone();
+        self.referer = download
+            .custom_headers
+            .get("Referer")
+            .cloned()
+            .unwrap_or_default();
+        self.cookie = download
+            .custom_headers
+            .get("Cookie")
+            .cloned()
+            .unwrap_or_default();
+        self.source = Some("browser".to_string());
+        // Re-probe once with the forwarded browser credentials.
+        self.trigger_probe(manager, rt, ctx);
     }
 
     pub fn trigger_probe(
@@ -594,7 +625,7 @@ impl AddDialogState {
                     probe: self.probe_result.clone(),
                     custom_headers: headers,
                     scheduled_at,
-                    source: None,
+                    source: self.source.clone(),
                 }))
             }
             AddMode::Batch => AddDialogSubmit::Batch {

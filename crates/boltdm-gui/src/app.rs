@@ -280,9 +280,34 @@ impl eframe::App for BoltDmApp {
             if self.snapshot.browser_capture_seq != self.last_seen_browser_seq {
                 self.last_seen_browser_seq = self.snapshot.browser_capture_seq;
                 if let Some((cap_id, ref name)) = self.snapshot.last_browser_capture {
-                    self.selected_id = Some(cap_id);
-                    let msg = format!("Caught download from browser: {name}");
-                    self.show_toast(ctx, msg, false);
+                    if let Some(download) = self
+                        .snapshot
+                        .downloads
+                        .iter()
+                        .find(|download| download.id == cap_id)
+                        .cloned()
+                    {
+                        if download.source.as_deref() == Some("browser-confirm") {
+                            // This is only a handoff envelope. Remove it before showing
+                            // the actual user-controlled download dialog.
+                            if let Err(error) = self.manager.remove(cap_id, false) {
+                                self.show_toast(ctx, format!("Browser handoff failed: {error}"), true);
+                            } else {
+                                self.add_dialog.open_from_browser(
+                                    &download,
+                                    &self.snapshot.config,
+                                    &self.manager,
+                                    &self.rt,
+                                    ctx,
+                                );
+                                self.show_toast(ctx, format!("Choose save location for: {name}"), false);
+                            }
+                        } else {
+                            self.selected_id = Some(cap_id);
+                            let msg = format!("Caught download from browser: {name}");
+                            self.show_toast(ctx, msg, false);
+                        }
+                    }
                 }
             }
         }
