@@ -1,0 +1,14 @@
+# Rust build outputs
+/target
+Cargo.lock
+
+# Temporary download files
+*.boltdm
+*.tmp
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
