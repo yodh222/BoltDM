@@ -1008,7 +1008,7 @@ impl DownloadManager {
                             }
                             rt.tick_count = rt.tick_count.wrapping_add(1);
                             // Append a speed graph sample every 4 ticks (~500ms).
-                            if rt.tick_count % 4 == 0 {
+                            if rt.tick_count.is_multiple_of(4) {
                                 if entry.speed_history.len() >= MAX_SPEED_HISTORY {
                                     entry.speed_history.pop_front();
                                 }
@@ -1018,7 +1018,7 @@ impl DownloadManager {
                     }
 
                     checkpoint_ticks = checkpoint_ticks.wrapping_add(1);
-                    should_checkpoint = checkpoint_ticks % 16 == 0;
+                    should_checkpoint = checkpoint_ticks.is_multiple_of(16);
                 }
 
                 if should_checkpoint {

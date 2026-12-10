@@ -18,6 +18,7 @@ pub fn prepare_part_file(part_path: &Path, total_size: Option<u64>) -> Result<()
 
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .read(true)
         .open(part_path)?;
