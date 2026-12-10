@@ -17,3 +17,4 @@ tray-icon.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 chrono.workspace = true
+windows-sys.workspace = true

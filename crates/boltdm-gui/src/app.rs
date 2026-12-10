@@ -1,5 +1,5 @@
 use crate::theme::{apply_theme, open_downloaded_file, reveal_in_folder, Palette};
-use crate::tray::{SystemTrayHandle, TrayCommand};
+use crate::tray::{reveal_window, SystemTrayHandle, TrayCommand};
 use crate::views::add_dialog::{AddDialogState, AddDialogSubmit};
 use crate::views::inspector::{show_inspector, InspectorAction};
 use crate::views::settings::SettingsDialogState;
@@ -54,7 +54,7 @@ impl BoltDmApp {
         let dark = snapshot.config.dark_mode;
         let scale = snapshot.config.ui_scale_percent;
         let palette = apply_theme(&cc.egui_ctx, dark, scale);
-        let tray = SystemTrayHandle::try_create(cc.egui_ctx.clone(), manager.clone());
+        let tray = SystemTrayHandle::try_create(cc.egui_ctx.clone());
 
         let add_dialog = AddDialogState::new(&snapshot.config);
         let settings_dialog = SettingsDialogState::new(&snapshot.config);
@@ -96,8 +96,9 @@ impl BoltDmApp {
         if let Some(ref tray) = self.tray {
             for cmd in tray.poll_commands() {
                 match cmd {
-                    TrayCommand::ShowWindow => {}
+                    TrayCommand::ShowWindow => reveal_window(ctx),
                     TrayCommand::OpenAddDialog => {
+                        reveal_window(ctx);
                         self.add_dialog.open_with_url(
                             None,
                             &self.snapshot.config,
@@ -105,6 +106,14 @@ impl BoltDmApp {
                             &self.rt,
                             ctx,
                         );
+                    }
+                    TrayCommand::ResumeAll => {
+                        self.manager.resume_all();
+                        self.show_toast(ctx, "Resumed all downloads", false);
+                    }
+                    TrayCommand::PauseAll => {
+                        self.manager.pause_all();
+                        self.show_toast(ctx, "Paused all downloads", false);
                     }
                     TrayCommand::QuitApp => {
                         self.allow_quit = true;

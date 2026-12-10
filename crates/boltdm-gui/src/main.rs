@@ -11,7 +11,61 @@ use boltdm_core::{build_http_client, DownloadManager};
 use tracing_subscriber::EnvFilter;
 use tray::build_viewport_icon;
 
+#[cfg(windows)]
+struct InstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Keeps one BoltDM process per desktop session. A later launch restores the
+/// first window instead of starting a second download engine and tray icon.
+#[cfg(windows)]
+fn acquire_single_instance() -> Option<InstanceGuard> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let mutex_name: Vec<u16> = "Local\\BoltDM.SingleInstance"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let title: Vec<u16> = "BoltDM — Fast File Downloader"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let window = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if !window.is_null() {
+            unsafe {
+                ShowWindow(window, SW_RESTORE);
+                SetForegroundWindow(window);
+            }
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(InstanceGuard(handle))
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    let Some(_instance_guard) = acquire_single_instance() else {
+        return Ok(());
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

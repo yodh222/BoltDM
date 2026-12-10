@@ -1,5 +1,4 @@
 use crate::theme::format_speed;
-use boltdm_core::DownloadManager;
 use std::sync::mpsc::{self, Receiver};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -8,6 +7,8 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 pub enum TrayCommand {
     ShowWindow,
     OpenAddDialog,
+    ResumeAll,
+    PauseAll,
     QuitApp,
 }
 
@@ -18,7 +19,7 @@ pub struct SystemTrayHandle {
 }
 
 impl SystemTrayHandle {
-    pub fn try_create(ctx: egui::Context, manager: DownloadManager) -> Option<Self> {
+    pub fn try_create(ctx: egui::Context) -> Option<Self> {
         let menu = Menu::new();
         let show_item = MenuItem::new("Show BoltDM", true, None);
         let add_item = MenuItem::new("Add Download URL...", true, None);
@@ -53,27 +54,24 @@ impl SystemTrayHandle {
 
         let (tx, rx) = mpsc::channel();
 
-        // Handle menu clicks immediately from the tray event thread (works even when window is hidden).
+        // Only queue work from the tray callback. Viewport commands must be
+        // executed by eframe's UI thread, otherwise hidden-window restore is
+        // unreliable on Windows.
         let tx_menu = tx.clone();
         let ctx_menu = ctx.clone();
-        let mgr_menu = manager;
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == show_id {
-                reveal_window(&ctx_menu);
                 let _ = tx_menu.send(TrayCommand::ShowWindow);
             } else if event.id == add_id {
-                reveal_window(&ctx_menu);
                 let _ = tx_menu.send(TrayCommand::OpenAddDialog);
             } else if event.id == resume_id {
-                mgr_menu.resume_all();
+                let _ = tx_menu.send(TrayCommand::ResumeAll);
             } else if event.id == pause_id {
-                mgr_menu.pause_all();
+                let _ = tx_menu.send(TrayCommand::PauseAll);
             } else if event.id == quit_id {
                 let _ = tx_menu.send(TrayCommand::QuitApp);
-                reveal_window(&ctx_menu);
-                ctx_menu.send_viewport_cmd(egui::ViewportCommand::Close);
-                ctx_menu.request_repaint();
             }
+            ctx_menu.request_repaint();
         }));
 
         // Left-click or double-click on tray icon restores the BoltDM window.
@@ -92,8 +90,8 @@ impl SystemTrayHandle {
                 }
             );
             if should_show {
-                reveal_window(&ctx_icon);
                 let _ = tx_icon.send(TrayCommand::ShowWindow);
+                ctx_icon.request_repaint();
             }
         }));
 
@@ -129,7 +127,7 @@ impl SystemTrayHandle {
     }
 }
 
-fn reveal_window(ctx: &egui::Context) {
+pub fn reveal_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
