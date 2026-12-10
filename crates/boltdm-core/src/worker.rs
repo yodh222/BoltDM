@@ -1,3 +1,4 @@
+use crate::probe::apply_custom_headers;
 use crate::scheduler::SegmentCoordinator;
 use crate::throttle::BandwidthLimiter;
 use crate::types::CoreError;
@@ -5,6 +6,7 @@ use crate::writer::{BufferedPositionalWriter, SequentialWriter};
 use futures_util::StreamExt;
 use reqwest::header::{ACCEPT_ENCODING, IF_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -19,6 +21,7 @@ pub struct WorkerContext {
     pub url: String,
     pub part_path: PathBuf,
     pub if_range_validator: Option<String>,
+    pub custom_headers: HashMap<String, String>,
     pub coordinator: Arc<SegmentCoordinator>,
     pub limiter: Arc<BandwidthLimiter>,
     pub cancel: CancellationToken,
@@ -50,11 +53,13 @@ pub async fn run_ranged_worker(ctx: WorkerContext) -> Result<(), CoreError> {
                 break;
             }
 
-            let mut req = ctx
-                .client
-                .get(&ctx.url)
-                .header(ACCEPT_ENCODING, "identity")
-                .header(RANGE, format!("bytes={cur}-{}", end - 1));
+            let mut req = apply_custom_headers(
+                ctx.client
+                    .get(&ctx.url)
+                    .header(ACCEPT_ENCODING, "identity")
+                    .header(RANGE, format!("bytes={cur}-{}", end - 1)),
+                &ctx.custom_headers,
+            );
 
             if let Some(ref validator) = ctx.if_range_validator {
                 req = req.header(IF_RANGE, validator);
@@ -207,13 +212,18 @@ pub async fn run_single_stream(
     client: Client,
     url: String,
     part_path: PathBuf,
+    custom_headers: HashMap<String, String>,
     limiter: Arc<BandwidthLimiter>,
     cancel: CancellationToken,
     bytes_counter: Arc<AtomicU64>,
 ) -> Result<u64, CoreError> {
+    let req = apply_custom_headers(
+        client.get(&url).header(ACCEPT_ENCODING, "identity"),
+        &custom_headers,
+    );
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-        res = client.get(&url).header(ACCEPT_ENCODING, "identity").send() => res?,
+        res = req.send() => res?,
     };
 
     let status = resp.status();

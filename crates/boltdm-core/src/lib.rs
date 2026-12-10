@@ -1,3 +1,4 @@
+pub mod ipc;
 pub mod manager;
 pub mod probe;
 pub mod scheduler;
@@ -23,7 +24,7 @@ use std::time::Duration;
 /// - Browser-compatible User-Agent so CDNs do not block requests
 pub fn build_http_client() -> Result<Client, CoreError> {
     let client = Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) BoltDM/0.1 Chrome/131.0.0.0 Safari/537.36")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) BoltDM/0.2 Chrome/131.0.0.0 Safari/537.36")
         .connect_timeout(Duration::from_secs(20))
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))

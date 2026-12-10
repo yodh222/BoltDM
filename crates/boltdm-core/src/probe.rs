@@ -1,19 +1,53 @@
 use crate::types::{CoreError, ProbeResult};
 use reqwest::header::{
-    HeaderMap, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION,
+    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, RequestBuilder, StatusCode};
+use std::collections::HashMap;
 use url::Url;
+
+/// Attach safe custom headers (e.g. `Referer`, `Cookie`, `Authorization`, `User-Agent`)
+/// while protecting transport-critical headers (`Range`, `Accept-Encoding`, `Host`).
+pub fn apply_custom_headers(
+    mut req: RequestBuilder,
+    extra: &HashMap<String, String>,
+) -> RequestBuilder {
+    for (k, v) in extra {
+        let key_trim = k.trim();
+        let val_trim = v.trim();
+        if key_trim.is_empty() || val_trim.is_empty() {
+            continue;
+        }
+        let lower = key_trim.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "range" | "if-range" | "accept-encoding" | "content-length" | "connection"
+        ) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(key_trim.as_bytes()),
+            HeaderValue::from_str(val_trim),
+        ) {
+            req = req.header(name, value);
+        }
+    }
+    req
+}
 
 /// Probe a URL to discover canonical redirect target, filename, total byte size,
 /// range-request capability, and cache validators (ETag / Last-Modified).
-///
-/// Strategy:
-/// 1. Send `HEAD` with `Accept-Encoding: identity`.
-/// 2. If `HEAD` fails (405/403/501/etc.) or does not report both `Content-Length`
-///    and `Accept-Ranges: bytes`, issue a lightweight `GET` with `Range: bytes=0-0`.
 pub async fn probe_url(client: &Client, raw_url: &str) -> Result<ProbeResult, CoreError> {
+    probe_url_with_headers(client, raw_url, &HashMap::new()).await
+}
+
+/// Probe a URL with optional custom headers (`Referer`, `Cookie`, `Authorization`, etc.).
+pub async fn probe_url_with_headers(
+    client: &Client,
+    raw_url: &str,
+    extra_headers: &HashMap<String, String>,
+) -> Result<ProbeResult, CoreError> {
     let trimmed = raw_url.trim();
     let parsed = Url::parse(trimmed).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -24,12 +58,13 @@ pub async fn probe_url(client: &Client, raw_url: &str) -> Result<ProbeResult, Co
 
     let mut head_meta: Option<RawProbeMeta> = None;
 
-    if let Ok(resp) = client
-        .head(parsed.clone())
-        .header(ACCEPT_ENCODING, "identity")
-        .send()
-        .await
-    {
+    let head_req = apply_custom_headers(
+        client
+            .head(parsed.clone())
+            .header(ACCEPT_ENCODING, "identity"),
+        extra_headers,
+    );
+    if let Ok(resp) = head_req.send().await {
         if resp.status().is_success() {
             let meta = extract_meta(resp.url().as_str(), resp.headers(), resp.status());
             if meta.supports_range && meta.total_size.is_some() {
@@ -40,12 +75,14 @@ pub async fn probe_url(client: &Client, raw_url: &str) -> Result<ProbeResult, Co
     }
 
     // Fallback or confirmation via GET Range: bytes=0-0 (widely supported by S3, R2, CDNs, GitHub).
-    let get_resp = client
-        .get(parsed)
-        .header(ACCEPT_ENCODING, "identity")
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await?;
+    let get_req = apply_custom_headers(
+        client
+            .get(parsed)
+            .header(ACCEPT_ENCODING, "identity")
+            .header(RANGE, "bytes=0-0"),
+        extra_headers,
+    );
+    let get_resp = get_req.send().await?;
 
     let status = get_resp.status();
     if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {

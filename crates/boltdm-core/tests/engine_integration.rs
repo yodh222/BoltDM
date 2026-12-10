@@ -45,6 +45,7 @@ fn generate_payload(len: usize) -> (Arc<Vec<u8>>, String) {
 async fn spawn_test_server(state: ServerState) -> SocketAddr {
     let app = Router::new()
         .route("/ranged", get(ranged_handler).head(head_handler))
+        .route("/protected", get(protected_handler).head(protected_head_handler))
         .route("/no-range", get(no_range_handler))
         .with_state(state);
 
@@ -54,6 +55,32 @@ async fn spawn_test_server(state: ServerState) -> SocketAddr {
         axum::serve(listener, app).await.unwrap();
     });
     addr
+}
+
+fn has_valid_auth(headers: &HeaderMap) -> bool {
+    let ref_ok = headers
+        .get(header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        == Some("https://portal.example.com/files");
+    let cookie_ok = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        == Some("session=bolt_secret_42");
+    ref_ok && cookie_ok
+}
+
+async fn protected_head_handler(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    if !has_valid_auth(&headers) {
+        return (StatusCode::FORBIDDEN, "Missing referer or cookie").into_response();
+    }
+    head_handler(State(state)).await
+}
+
+async fn protected_handler(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    if !has_valid_auth(&headers) {
+        return (StatusCode::FORBIDDEN, "Missing referer or cookie").into_response();
+    }
+    ranged_handler(State(state), headers).await
 }
 
 async fn head_handler(State(state): State<ServerState>) -> Response {
@@ -219,6 +246,9 @@ async fn multi_segment_download_matches_sha256() {
             connections: Some(8),
             start_immediately: true,
             probe: None,
+            custom_headers: Default::default(),
+            scheduled_at: None,
+            source: None,
         })
         .unwrap();
 
@@ -258,6 +288,9 @@ async fn dynamic_work_stealing_under_slow_worker() {
             connections: Some(4),
             start_immediately: true,
             probe: None,
+            custom_headers: Default::default(),
+            scheduled_at: None,
+            source: None,
         })
         .unwrap();
 
@@ -303,6 +336,9 @@ async fn pause_and_resume_across_manager_restart() {
                 connections: Some(4),
                 start_immediately: true,
                 probe: None,
+            custom_headers: Default::default(),
+            scheduled_at: None,
+            source: None,
             })
             .unwrap();
 
@@ -372,6 +408,9 @@ async fn non_range_server_fallback_succeeds() {
             connections: Some(8),
             start_immediately: true,
             probe: None,
+            custom_headers: Default::default(),
+            scheduled_at: None,
+            source: None,
         })
         .unwrap();
 
@@ -410,6 +449,9 @@ async fn transient_503_retries_and_succeeds() {
             connections: Some(4),
             start_immediately: true,
             probe: None,
+            custom_headers: Default::default(),
+            scheduled_at: None,
+            source: None,
         })
         .unwrap();
 
@@ -453,6 +495,9 @@ async fn global_speed_limit_throttles_throughput() {
             connections: Some(4),
             start_immediately: true,
             probe: None,
+            custom_headers: Default::default(),
+            scheduled_at: None,
+            source: None,
         })
         .unwrap();
 
@@ -501,6 +546,9 @@ async fn add_and_resume_from_non_tokio_os_thread() {
                 connections: Some(8),
                 start_immediately: false,
                 probe: None,
+            custom_headers: Default::default(),
+            scheduled_at: None,
+            source: None,
             })
             .unwrap();
         // Calling resume() from a non-Tokio thread MUST NOT panic!
@@ -547,6 +595,9 @@ async fn live_ubuntu_iso_probe_and_partial_download() {
                 connections: Some(8),
                 start_immediately: true,
                 probe: None,
+            custom_headers: Default::default(),
+            scheduled_at: None,
+            source: None,
             })
             .unwrap()
     })
@@ -579,5 +630,180 @@ async fn live_ubuntu_iso_probe_and_partial_download() {
     }
 
     mgr.pause(id).unwrap();
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn ipc_server_accepts_browser_download_with_custom_headers() {
+    let (payload, expected_sha) = generate_payload(2 * 1024 * 1024);
+    let addr = spawn_test_server(ServerState {
+        payload,
+        etag: "\"auth-v1\"".into(),
+        fail_first_n_range_gets: Arc::new(AtomicUsize::new(0)),
+        throttle_zero_range: false,
+        gentle_delay_ms: 0,
+    })
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let mgr = DownloadManager::with_state_path(
+        build_http_client().unwrap(),
+        tmp.path().join("state.json"),
+    );
+    let ipc_port = mgr.start_ipc_on(0).await.unwrap();
+    let client = build_http_client().unwrap();
+
+    // 1. Ping IPC
+    let ping_txt = client
+        .get(format!("http://127.0.0.1:{ipc_port}/api/ping"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let ping: serde_json::Value = serde_json::from_str(&ping_txt).unwrap();
+    assert_eq!(ping["app"], "BoltDM");
+    assert_eq!(ping["status"], "ok");
+
+    // 2. Submit browser download with Referer & Cookie to protected endpoint
+    let post_resp = client
+        .post(format!("http://127.0.0.1:{ipc_port}/api/downloads"))
+        .header("Content-Type", "application/json")
+        .body(
+            serde_json::json!({
+                "url": format!("http://{addr}/protected"),
+                "save_dir": tmp.path(),
+                "filename": "protected_browser.bin",
+                "connections": 4,
+                "start_immediately": true,
+                "referer": "https://portal.example.com/files",
+                "cookies": "session=bolt_secret_42"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::CREATED);
+    let body_txt = post_resp.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body_txt).unwrap();
+    let id = uuid::Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+
+    let finished = wait_for_terminal(&mgr, id, Duration::from_secs(15)).await;
+    assert_eq!(finished.status, DownloadStatus::Completed);
+    assert_eq!(finished.source.as_deref(), Some("browser"));
+    assert_eq!(mgr.snapshot().browser_capture_seq, 1);
+
+    // 3. Status endpoint reports completed total
+    let status_txt = client
+        .get(format!("http://127.0.0.1:{ipc_port}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_str(&status_txt).unwrap();
+    assert_eq!(status["total_downloads"], 1);
+
+    let actual_sha = mgr.verify_sha256(id).await.unwrap();
+    assert_eq!(actual_sha, expected_sha);
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn scheduled_download_starts_automatically_when_due() {
+    let (payload, expected_sha) = generate_payload(1024 * 1024);
+    let addr = spawn_test_server(ServerState {
+        payload,
+        etag: "\"sched-v1\"".into(),
+        fail_first_n_range_gets: Arc::new(AtomicUsize::new(0)),
+        throttle_zero_range: false,
+        gentle_delay_ms: 0,
+    })
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let mgr = DownloadManager::with_state_path(
+        build_http_client().unwrap(),
+        tmp.path().join("state.json"),
+    );
+
+    let due = chrono::Utc::now() + chrono::Duration::milliseconds(450);
+    let id = mgr
+        .add_download(AddDownloadRequest {
+            url: format!("http://{addr}/ranged"),
+            save_dir: Some(tmp.path().to_path_buf()),
+            filename: Some("scheduled.bin".into()),
+            connections: Some(4),
+            start_immediately: false,
+            probe: None,
+            custom_headers: Default::default(),
+            scheduled_at: Some(due),
+            source: None,
+        })
+        .unwrap();
+
+    let initial = mgr.snapshot();
+    assert_eq!(initial.scheduled_count, 1);
+    assert_eq!(initial.downloads[0].status, DownloadStatus::Scheduled);
+
+    // Without calling resume(), scheduler should automatically wake & complete the download.
+    let finished = wait_for_terminal(&mgr, id, Duration::from_secs(15)).await;
+    assert_eq!(finished.status, DownloadStatus::Completed);
+    let actual_sha = mgr.verify_sha256(id).await.unwrap();
+    assert_eq!(actual_sha, expected_sha);
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_add_and_queue_priority_reordering() {
+    let (payload, expected_sha) = generate_payload(512 * 1024);
+    let addr = spawn_test_server(ServerState {
+        payload,
+        etag: "\"batch-v1\"".into(),
+        fail_first_n_range_gets: Arc::new(AtomicUsize::new(0)),
+        throttle_zero_range: false,
+        gentle_delay_ms: 0,
+    })
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let mgr = DownloadManager::with_state_path(
+        build_http_client().unwrap(),
+        tmp.path().join("state.json"),
+    );
+
+    let urls = vec![
+        format!("http://{addr}/ranged?item=1"),
+        format!("http://{addr}/ranged?item=2"),
+        format!("http://{addr}/ranged?item=3"),
+    ];
+
+    let results = mgr.add_batch_downloads(
+        urls,
+        Some(tmp.path().to_path_buf()),
+        Some(2),
+        false,
+        None,
+        Default::default(),
+    );
+    let ids: Vec<_> = results.into_iter().map(|r| r.unwrap()).collect();
+    assert_eq!(ids.len(), 3);
+
+    // Move item 3 up to index 1
+    assert!(mgr.move_download(ids[2], true));
+    let snap = mgr.snapshot();
+    assert_eq!(snap.downloads[1].id, ids[2]);
+
+    mgr.resume_all();
+    for id in ids {
+        let done = wait_for_terminal(&mgr, id, Duration::from_secs(15)).await;
+        assert_eq!(done.status, DownloadStatus::Completed);
+        let sha = mgr.verify_sha256(id).await.unwrap();
+        assert_eq!(sha, expected_sha);
+    }
+
     mgr.shutdown().await;
 }

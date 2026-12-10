@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use thiserror::Error;
 use uuid::Uuid;
@@ -38,6 +39,7 @@ pub enum CoreError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DownloadStatus {
+    Scheduled,
     Queued,
     Probing,
     Downloading,
@@ -116,6 +118,37 @@ pub struct AddDownloadRequest {
     pub connections: Option<u8>,
     pub start_immediately: bool,
     pub probe: Option<ProbeResult>,
+    pub custom_headers: HashMap<String, String>,
+    pub scheduled_at: Option<DateTime<Utc>>,
+    pub source: Option<String>,
+}
+
+impl AddDownloadRequest {
+    pub fn simple(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            save_dir: None,
+            filename: None,
+            connections: None,
+            start_immediately: true,
+            probe: None,
+            custom_headers: HashMap::new(),
+            scheduled_at: None,
+            source: None,
+        }
+    }
+}
+
+fn default_ipc_enabled() -> bool {
+    true
+}
+
+fn default_ipc_port() -> u16 {
+    16888
+}
+
+fn default_minimize_to_tray() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +158,12 @@ pub struct AppConfig {
     pub max_concurrent_downloads: usize,
     pub global_speed_limit_bps: u64,
     pub dark_mode: bool,
+    #[serde(default = "default_ipc_enabled")]
+    pub ipc_enabled: bool,
+    #[serde(default = "default_ipc_port")]
+    pub ipc_port: u16,
+    #[serde(default = "default_minimize_to_tray")]
+    pub minimize_to_tray: bool,
 }
 
 impl Default for AppConfig {
@@ -140,6 +179,9 @@ impl Default for AppConfig {
             max_concurrent_downloads: 3,
             global_speed_limit_bps: 0,
             dark_mode: true,
+            ipc_enabled: default_ipc_enabled(),
+            ipc_port: default_ipc_port(),
+            minimize_to_tray: default_minimize_to_tray(),
         }
     }
 }
@@ -148,6 +190,9 @@ impl AppConfig {
     pub fn sanitize(&mut self) {
         self.default_connections = self.default_connections.clamp(1, 32);
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 10);
+        if self.ipc_port < 1024 {
+            self.ipc_port = default_ipc_port();
+        }
     }
 }
 
@@ -175,6 +220,9 @@ pub struct DownloadSnapshot {
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
     pub sha256: Option<String>,
+    pub custom_headers: HashMap<String, String>,
+    pub scheduled_at: Option<DateTime<Utc>>,
+    pub source: Option<String>,
 }
 
 impl DownloadSnapshot {
@@ -199,5 +247,9 @@ pub struct ManagerSnapshot {
     pub downloads: Vec<DownloadSnapshot>,
     pub global_speed_bps: u64,
     pub active_count: usize,
+    pub scheduled_count: usize,
+    pub ipc_listening_port: Option<u16>,
+    pub browser_capture_seq: u64,
+    pub last_browser_capture: Option<(DownloadId, String)>,
     pub config: AppConfig,
 }

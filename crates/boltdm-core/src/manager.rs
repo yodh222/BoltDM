@@ -1,4 +1,5 @@
-use crate::probe::probe_url;
+use crate::ipc::{bind_ipc_listener, serve_ipc_listener};
+use crate::probe::probe_url_with_headers;
 use crate::scheduler::SegmentCoordinator;
 use crate::storage::{
     compute_file_sha256, default_state_path, load_state, save_state, PersistedDownload,
@@ -13,7 +14,7 @@ use crate::worker::{run_ranged_worker, run_single_stream, WorkerContext};
 use crate::writer::{finalize_part_file, prepare_part_file, resolve_unique_path};
 use chrono::{DateTime, Utc};
 use reqwest::Client;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,6 +60,9 @@ struct DownloadEntry {
     created_at: DateTime<Utc>,
     completed_at: Option<DateTime<Utc>>,
     sha256: Option<String>,
+    custom_headers: HashMap<String, String>,
+    scheduled_at: Option<DateTime<Utc>>,
+    source: Option<String>,
     runtime: Option<ActiveRuntime>,
 }
 
@@ -86,6 +90,9 @@ impl DownloadEntry {
             created_at: p.created_at,
             completed_at: p.completed_at,
             sha256: p.sha256,
+            custom_headers: p.custom_headers,
+            scheduled_at: p.scheduled_at,
+            source: p.source,
             runtime: None,
         }
     }
@@ -123,6 +130,9 @@ impl DownloadEntry {
             created_at: self.created_at,
             completed_at: self.completed_at,
             sha256: self.sha256.clone(),
+            custom_headers: self.custom_headers.clone(),
+            scheduled_at: self.scheduled_at,
+            source: self.source.clone(),
         }
     }
 
@@ -200,6 +210,9 @@ impl DownloadEntry {
             created_at: self.created_at,
             completed_at: self.completed_at,
             sha256: self.sha256.clone(),
+            custom_headers: self.custom_headers.clone(),
+            scheduled_at: self.scheduled_at,
+            source: self.source.clone(),
         }
     }
 }
@@ -207,6 +220,11 @@ impl DownloadEntry {
 struct StateInner {
     config: AppConfig,
     downloads: Vec<DownloadEntry>,
+    ipc_listening_port: Option<u16>,
+    ipc_managed: bool,
+    ipc_cancel: Option<CancellationToken>,
+    browser_capture_seq: u64,
+    last_browser_capture: Option<(DownloadId, String)>,
 }
 
 type UpdateCallback = Arc<dyn Fn() + Send + Sync>;
@@ -229,12 +247,14 @@ pub struct DownloadManager {
 }
 
 impl DownloadManager {
-    /// Initialize `DownloadManager` using the default platform state path.
+    /// Initialize `DownloadManager` using the default platform state path and start IPC if enabled.
     pub fn new(client: Client) -> Self {
-        Self::with_state_path(client, default_state_path())
+        let mgr = Self::with_handle(client, default_state_path(), tokio::runtime::Handle::current());
+        mgr.sync_ipc_server();
+        mgr
     }
 
-    /// Initialize `DownloadManager` with a custom state file path (ideal for tests).
+    /// Initialize `DownloadManager` with a custom state file path (ideal for tests; does not auto-bind IPC).
     pub fn with_state_path(client: Client, state_path: PathBuf) -> Self {
         Self::with_handle(client, state_path, tokio::runtime::Handle::current())
     }
@@ -259,6 +279,11 @@ impl DownloadManager {
         let state_inner = StateInner {
             config: persisted.config,
             downloads: entries,
+            ipc_listening_port: None,
+            ipc_managed: false,
+            ipc_cancel: None,
+            browser_capture_seq: 0,
+            last_browser_capture: None,
         };
 
         let initial_snapshot = build_snapshot(&state_inner);
@@ -280,6 +305,74 @@ impl DownloadManager {
 
         manager.spawn_ticker();
         manager
+    }
+
+    /// Start or restart the localhost HTTP IPC server according to `config.ipc_enabled` & `config.ipc_port`.
+    pub fn sync_ipc_server(&self) {
+        let (enabled, port) = {
+            let mut state = self.inner.state.lock().expect("state poisoned");
+            state.ipc_managed = true;
+            if let Some(prev) = state.ipc_cancel.take() {
+                prev.cancel();
+            }
+            state.ipc_listening_port = None;
+            (state.config.ipc_enabled, state.config.ipc_port)
+        };
+
+        if !enabled {
+            self.publish_snapshot();
+            return;
+        }
+
+        let cancel = CancellationToken::new();
+        {
+            let mut state = self.inner.state.lock().expect("state poisoned");
+            state.ipc_cancel = Some(cancel.clone());
+        }
+
+        let mgr = self.clone();
+        self.inner.rt.spawn(async move {
+            match bind_ipc_listener(port).await {
+                Ok((listener, addr)) => {
+                    tracing::info!("BoltDM local IPC listening on http://{addr}");
+                    {
+                        let mut state = mgr.inner.state.lock().expect("state poisoned");
+                        state.ipc_listening_port = Some(addr.port());
+                    }
+                    mgr.publish_snapshot();
+                    serve_ipc_listener(listener, mgr.clone(), cancel).await;
+                }
+                Err(err) => {
+                    tracing::warn!("Could not bind local IPC on 127.0.0.1:{port}: {err}");
+                    {
+                        let mut state = mgr.inner.state.lock().expect("state poisoned");
+                        state.ipc_listening_port = None;
+                    }
+                    mgr.publish_snapshot();
+                }
+            }
+        });
+    }
+
+    /// Explicitly start the localhost IPC server on a specific port (`0` for ephemeral OS port) and return the bound port.
+    pub async fn start_ipc_on(&self, port: u16) -> Result<u16, CoreError> {
+        let (listener, addr) = bind_ipc_listener(port).await?;
+        let cancel = CancellationToken::new();
+        {
+            let mut state = self.inner.state.lock().expect("state poisoned");
+            if let Some(prev) = state.ipc_cancel.take() {
+                prev.cancel();
+            }
+            state.ipc_cancel = Some(cancel.clone());
+            state.ipc_listening_port = Some(addr.port());
+        }
+        self.publish_snapshot();
+
+        let mgr = self.clone();
+        self.inner.rt.spawn(async move {
+            serve_ipc_listener(listener, mgr, cancel).await;
+        });
+        Ok(addr.port())
     }
 
     /// Register an optional callback invoked whenever a new `ManagerSnapshot` is published
@@ -304,7 +397,16 @@ impl DownloadManager {
 
     /// Probe a URL to inspect filename, size, and range support before starting a download.
     pub async fn probe(&self, url: &str) -> Result<ProbeResult, CoreError> {
-        probe_url(&self.inner.client, url).await
+        probe_url_with_headers(&self.inner.client, url, &HashMap::new()).await
+    }
+
+    /// Probe a URL with custom headers (`Referer`, `Cookie`, `Authorization`, etc.).
+    pub async fn probe_with_headers(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<ProbeResult, CoreError> {
+        probe_url_with_headers(&self.inner.client, url, headers).await
     }
 
     /// Add a new download to the manager.
@@ -318,6 +420,9 @@ impl DownloadManager {
         }
 
         let id = Uuid::new_v4();
+        let mut should_schedule = false;
+        let mut wake_ticker = false;
+
         {
             let mut state = self.inner.state.lock().expect("state poisoned");
             let save_dir = req
@@ -354,13 +459,31 @@ impl DownloadManager {
                 None => (detected_name, false),
             };
 
-            let dest_path = resolve_unique_path(&save_dir, &filename);
+            let dest_path = resolve_unique_for_state(&save_dir, &filename, &state.downloads, None);
             let final_filename = dest_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&filename)
                 .to_string();
             let part_path = make_part_path(&dest_path);
+
+            let now = Utc::now();
+            let (status, scheduled_at) = match req.scheduled_at {
+                Some(ts) if ts > now => {
+                    wake_ticker = true;
+                    (DownloadStatus::Scheduled, Some(ts))
+                }
+                _ if req.start_immediately => {
+                    should_schedule = true;
+                    (DownloadStatus::Queued, None)
+                }
+                _ => (DownloadStatus::Paused, None),
+            };
+
+            if req.source.as_deref() == Some("browser") {
+                state.browser_capture_seq = state.browser_capture_seq.wrapping_add(1);
+                state.last_browser_capture = Some((id, final_filename.clone()));
+            }
 
             let entry = DownloadEntry {
                 id,
@@ -373,11 +496,7 @@ impl DownloadManager {
                 part_path,
                 total_size,
                 downloaded_bytes: 0,
-                status: if req.start_immediately {
-                    DownloadStatus::Queued
-                } else {
-                    DownloadStatus::Paused
-                },
+                status,
                 supports_range,
                 probed,
                 connections,
@@ -385,9 +504,12 @@ impl DownloadManager {
                 speed_history: VecDeque::with_capacity(MAX_SPEED_HISTORY),
                 etag,
                 last_modified,
-                created_at: Utc::now(),
+                created_at: now,
                 completed_at: None,
                 sha256: None,
+                custom_headers: req.custom_headers,
+                scheduled_at,
+                source: req.source,
                 runtime: None,
             };
 
@@ -395,13 +517,114 @@ impl DownloadManager {
         }
 
         self.persist_and_publish();
-        if req.start_immediately {
+        if wake_ticker {
+            self.inner.ticker_wake.notify_one();
+        }
+        if should_schedule {
             self.schedule_queue();
         }
         Ok(id)
     }
 
-    /// Pause a single active or queued download.
+    /// Add multiple URLs at once (batch queue / batch scheduled download).
+    pub fn add_batch_downloads(
+        &self,
+        urls: Vec<String>,
+        save_dir: Option<PathBuf>,
+        connections: Option<u8>,
+        start_immediately: bool,
+        scheduled_at: Option<DateTime<Utc>>,
+        custom_headers: HashMap<String, String>,
+    ) -> Vec<Result<DownloadId, CoreError>> {
+        // Insert in reverse so the first URL in the list sits at the top of the queue.
+        let mut results = Vec::with_capacity(urls.len());
+        for url in urls.into_iter().rev() {
+            let trimmed = url.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let res = self.add_download(AddDownloadRequest {
+                url: trimmed,
+                save_dir: save_dir.clone(),
+                filename: None,
+                connections,
+                start_immediately,
+                probe: None,
+                custom_headers: custom_headers.clone(),
+                scheduled_at,
+                source: Some("batch".to_string()),
+            });
+            results.push(res);
+        }
+        results.reverse();
+        results
+    }
+
+    /// Move a download up or down in the list (controls queue priority order).
+    pub fn move_download(&self, id: DownloadId, up: bool) -> bool {
+        let moved = {
+            let mut state = self.inner.state.lock().expect("state poisoned");
+            let Some(pos) = state.downloads.iter().position(|d| d.id == id) else {
+                return false;
+            };
+            if up && pos > 0 {
+                state.downloads.swap(pos, pos - 1);
+                true
+            } else if !up && pos + 1 < state.downloads.len() {
+                state.downloads.swap(pos, pos + 1);
+                true
+            } else {
+                false
+            }
+        };
+        if moved {
+            self.persist_and_publish();
+        }
+        moved
+    }
+
+    /// Schedule (or clear schedule for) a download.
+    pub fn set_schedule(
+        &self,
+        id: DownloadId,
+        scheduled_at: Option<DateTime<Utc>>,
+    ) -> Result<(), CoreError> {
+        let mut wake = false;
+        {
+            let mut state = self.inner.state.lock().expect("state poisoned");
+            let entry = state
+                .downloads
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or(CoreError::NotFound(id))?;
+            if entry.status == DownloadStatus::Completed {
+                return Ok(());
+            }
+            if let Some(ts) = scheduled_at {
+                if let Some(ref mut rt) = entry.runtime {
+                    rt.pending_resume = false;
+                    rt.cancel.cancel();
+                }
+                entry.scheduled_at = Some(ts);
+                if entry.runtime.is_none() {
+                    entry.status = DownloadStatus::Scheduled;
+                }
+                wake = true;
+            } else {
+                entry.scheduled_at = None;
+                if entry.status == DownloadStatus::Scheduled {
+                    entry.status = DownloadStatus::Paused;
+                }
+            }
+        }
+        self.persist_and_publish();
+        if wake {
+            self.inner.ticker_wake.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Pause a single active, queued, or scheduled download.
     pub fn pause(&self, id: DownloadId) -> Result<(), CoreError> {
         {
             let mut state = self.inner.state.lock().expect("state poisoned");
@@ -411,10 +634,11 @@ impl DownloadManager {
                 .find(|d| d.id == id)
                 .ok_or(CoreError::NotFound(id))?;
 
+            entry.scheduled_at = None;
             if let Some(ref mut rt) = entry.runtime {
                 rt.pending_resume = false;
                 rt.cancel.cancel();
-            } else if entry.status == DownloadStatus::Queued {
+            } else if matches!(entry.status, DownloadStatus::Queued | DownloadStatus::Scheduled) {
                 entry.status = DownloadStatus::Paused;
             }
         }
@@ -422,15 +646,17 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// Pause all active and queued downloads.
+    /// Pause all active, queued, and scheduled downloads.
     pub fn pause_all(&self) {
         {
             let mut state = self.inner.state.lock().expect("state poisoned");
             for entry in &mut state.downloads {
+                entry.scheduled_at = None;
                 if let Some(ref mut rt) = entry.runtime {
                     rt.pending_resume = false;
                     rt.cancel.cancel();
-                } else if entry.status == DownloadStatus::Queued {
+                } else if matches!(entry.status, DownloadStatus::Queued | DownloadStatus::Scheduled)
+                {
                     entry.status = DownloadStatus::Paused;
                 }
             }
@@ -438,7 +664,7 @@ impl DownloadManager {
         self.persist_and_publish();
     }
 
-    /// Resume a paused or failed download.
+    /// Resume a paused, scheduled, or failed download immediately.
     pub fn resume(&self, id: DownloadId) -> Result<(), CoreError> {
         {
             let mut state = self.inner.state.lock().expect("state poisoned");
@@ -448,6 +674,7 @@ impl DownloadManager {
                 .find(|d| d.id == id)
                 .ok_or(CoreError::NotFound(id))?;
 
+            entry.scheduled_at = None;
             if let Some(ref mut rt) = entry.runtime {
                 if rt.cancel.is_cancelled() {
                     rt.pending_resume = true;
@@ -455,7 +682,10 @@ impl DownloadManager {
                 return Ok(());
             }
 
-            if matches!(entry.status, DownloadStatus::Paused | DownloadStatus::Failed(_)) {
+            if matches!(
+                entry.status,
+                DownloadStatus::Paused | DownloadStatus::Failed(_) | DownloadStatus::Scheduled
+            ) {
                 entry.status = DownloadStatus::Queued;
             }
         }
@@ -472,6 +702,7 @@ impl DownloadManager {
                 if entry.runtime.is_none()
                     && matches!(entry.status, DownloadStatus::Paused | DownloadStatus::Failed(_))
                 {
+                    entry.scheduled_at = None;
                     entry.status = DownloadStatus::Queued;
                 }
             }
@@ -500,7 +731,6 @@ impl DownloadManager {
             let part = removed.part_path;
             let dest = removed.dest_path;
             self.inner.rt.spawn(async move {
-                // Brief grace period if workers were still closing handles on Windows.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let _ = std::fs::remove_file(&part);
                 if removed.status == DownloadStatus::Completed {
@@ -525,17 +755,26 @@ impl DownloadManager {
         self.persist_and_publish();
     }
 
-    /// Update configuration and apply live changes (speed limit, concurrency, theme).
+    /// Update configuration and apply live changes (speed limit, concurrency, IPC, theme).
     pub fn update_config(&self, mut new_config: AppConfig) {
         new_config.sanitize();
         self.inner
             .limiter
             .set_limit_bps(new_config.global_speed_limit_bps);
-        {
+
+        let restart_ipc = {
             let mut state = self.inner.state.lock().expect("state poisoned");
+            let ipc_changed = state.ipc_managed
+                && (state.config.ipc_enabled != new_config.ipc_enabled
+                    || state.config.ipc_port != new_config.ipc_port);
             state.config = new_config;
-        }
+            ipc_changed
+        };
+
         self.persist_and_publish();
+        if restart_ipc {
+            self.sync_ipc_server();
+        }
         self.schedule_queue();
     }
 
@@ -567,10 +806,30 @@ impl DownloadManager {
         Ok(digest)
     }
 
-    /// Gracefully pause active downloads and flush state to disk before application exit.
+    /// Gracefully pause active downloads, stop IPC server, and flush state to disk before exit.
     pub async fn shutdown(&self) {
-        self.pause_all();
-        // Wait briefly for workers to flush buffers and exit cleanly.
+        // Cancel IPC listener if active
+        {
+            let mut state = self.inner.state.lock().expect("state poisoned");
+            if let Some(ipc_c) = state.ipc_cancel.take() {
+                ipc_c.cancel();
+            }
+            state.ipc_listening_port = None;
+        }
+
+        // Pause active downloads (preserve Scheduled items across restarts!)
+        {
+            let mut state = self.inner.state.lock().expect("state poisoned");
+            for entry in &mut state.downloads {
+                if let Some(ref mut rt) = entry.runtime {
+                    rt.pending_resume = false;
+                    rt.cancel.cancel();
+                } else if entry.status == DownloadStatus::Queued {
+                    entry.status = DownloadStatus::Paused;
+                }
+            }
+        }
+
         for _ in 0..30 {
             let any_running = {
                 let state = self.inner.state.lock().expect("state poisoned");
@@ -598,9 +857,9 @@ impl DownloadManager {
                 return;
             }
 
-            // Start oldest queued entries first (bottom of list since newest are inserted at 0).
+            // Start queued downloads in priority (top-to-bottom list) order.
             let mut ids = Vec::new();
-            for entry in state.downloads.iter_mut().rev() {
+            for entry in state.downloads.iter_mut() {
                 if ids.len() >= slots {
                     break;
                 }
@@ -639,7 +898,7 @@ impl DownloadManager {
     }
 
     async fn run_download_task(&self, id: DownloadId) {
-        let (needs_probe, url, cancel, bytes_counter) = {
+        let (needs_probe, url, custom_headers, cancel, bytes_counter) = {
             let state = self.inner.state.lock().expect("state poisoned");
             let Some(entry) = state.downloads.iter().find(|d| d.id == id) else {
                 return;
@@ -650,6 +909,7 @@ impl DownloadManager {
             (
                 !entry.probed,
                 entry.url.clone(),
+                entry.custom_headers.clone(),
                 rt.cancel.clone(),
                 Arc::clone(&rt.bytes_counter),
             )
@@ -659,7 +919,7 @@ impl DownloadManager {
         if needs_probe {
             let probe_res = tokio::select! {
                 _ = cancel.cancelled() => Err(CoreError::Cancelled),
-                res = probe_url(&self.inner.client, &url) => res,
+                res = probe_url_with_headers(&self.inner.client, &url, &custom_headers) => res,
             };
 
             match probe_res {
@@ -674,16 +934,26 @@ impl DownloadManager {
                             entry.last_modified = probe.last_modified;
                             entry.probed = true;
                             if !entry.custom_filename {
-                                let dest = resolve_unique_path(&entry.save_dir, &probe.filename);
-                                entry.filename = dest
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or(&probe.filename)
-                                    .to_string();
-                                entry.part_path = make_part_path(&dest);
-                                entry.dest_path = dest;
+                                let save_dir = entry.save_dir.clone();
+                                let dest = resolve_unique_for_state(
+                                    &save_dir,
+                                    &probe.filename,
+                                    &state.downloads,
+                                    Some(id),
+                                );
+                                if let Some(entry) = state.downloads.iter_mut().find(|d| d.id == id) {
+                                    entry.filename = dest
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(&probe.filename)
+                                        .to_string();
+                                    entry.part_path = make_part_path(&dest);
+                                    entry.dest_path = dest;
+                                }
                             }
-                            entry.status = DownloadStatus::Downloading;
+                            if let Some(entry) = state.downloads.iter_mut().find(|d| d.id == id) {
+                                entry.status = DownloadStatus::Downloading;
+                            }
                         }
                     }
                     self.persist_and_publish();
@@ -711,6 +981,7 @@ impl DownloadManager {
                 connections,
                 persisted_segments,
                 if_range_validator,
+                headers,
             ) = {
                 let state = self.inner.state.lock().expect("state poisoned");
                 let Some(entry) = state.downloads.iter().find(|d| d.id == id) else {
@@ -730,12 +1001,12 @@ impl DownloadManager {
                         entry.persisted_segments.clone()
                     },
                     validator,
+                    entry.custom_headers.clone(),
                 )
             };
 
             if supports_range {
                 let Some(total) = total_size else {
-                    // Should not happen, fall through to single stream.
                     restart_fresh_once = true;
                     continue;
                 };
@@ -764,7 +1035,6 @@ impl DownloadManager {
                     SegmentCoordinator::new(total, connections)
                 });
 
-                // Attach coordinator to runtime for live UI inspection.
                 {
                     let mut state = self.inner.state.lock().expect("state poisoned");
                     if let Some(entry) = state.downloads.iter_mut().find(|d| d.id == id) {
@@ -785,6 +1055,7 @@ impl DownloadManager {
                         url: final_url.clone(),
                         part_path: part_path.clone(),
                         if_range_validator: if_range_validator.clone(),
+                        custom_headers: headers.clone(),
                         coordinator: Arc::clone(&coordinator),
                         limiter: Arc::clone(&self.inner.limiter),
                         cancel: worker_cancel.clone(),
@@ -821,7 +1092,6 @@ impl DownloadManager {
                 }
 
                 if cancel.is_cancelled() {
-                    // Snapshot exact persisted segment state before clearing runtime.
                     let saved_segs = coordinator.export_persisted();
                     let saved_bytes = coordinator.downloaded_bytes();
                     {
@@ -911,6 +1181,7 @@ impl DownloadManager {
                     self.inner.client.clone(),
                     final_url,
                     part_path.clone(),
+                    headers,
                     Arc::clone(&self.inner.limiter),
                     cancel.clone(),
                     Arc::clone(&bytes_counter),
@@ -967,6 +1238,8 @@ impl DownloadManager {
                 entry.runtime = None;
                 entry.status = if pending_resume && next_status == DownloadStatus::Paused {
                     DownloadStatus::Queued
+                } else if entry.scheduled_at.is_some() && next_status == DownloadStatus::Paused {
+                    DownloadStatus::Scheduled
                 } else {
                     next_status
                 };
@@ -974,6 +1247,46 @@ impl DownloadManager {
         }
         self.persist_and_publish();
         self.schedule_queue();
+    }
+
+    fn promote_due_scheduled(&self) -> (bool, Option<Duration>) {
+        let now = Utc::now();
+        let mut promoted_any = false;
+        let mut earliest_wait: Option<Duration> = None;
+
+        {
+            let mut state = self.inner.state.lock().expect("state poisoned");
+            for entry in &mut state.downloads {
+                if entry.status == DownloadStatus::Scheduled {
+                    match entry.scheduled_at {
+                        Some(ts) if ts <= now => {
+                            entry.status = DownloadStatus::Queued;
+                            entry.scheduled_at = None;
+                            promoted_any = true;
+                        }
+                        Some(ts) => {
+                            let wait = (ts - now)
+                                .to_std()
+                                .unwrap_or(Duration::from_millis(50))
+                                .max(Duration::from_millis(25));
+                            earliest_wait = Some(match earliest_wait {
+                                Some(prev) => prev.min(wait),
+                                None => wait,
+                            });
+                        }
+                        None => {
+                            entry.status = DownloadStatus::Paused;
+                        }
+                    }
+                }
+            }
+        }
+
+        if promoted_any {
+            self.persist_and_publish();
+            self.schedule_queue();
+        }
+        (promoted_any, earliest_wait)
     }
 
     fn spawn_ticker(&self) {
@@ -984,18 +1297,36 @@ impl DownloadManager {
             let mut checkpoint_ticks: u32 = 0;
 
             loop {
+                let (_, next_schedule_wait) = mgr.promote_due_scheduled();
+
                 let has_active = {
                     let state = mgr.inner.state.lock().expect("state poisoned");
                     state.downloads.iter().any(|d| d.runtime.is_some())
                 };
 
                 if !has_active {
-                    // Sleep at 0% CPU until a download starts or shutdown occurs.
-                    tokio::select! {
-                        _ = mgr.inner.shutdown.cancelled() => break,
-                        _ = mgr.inner.ticker_wake.notified() => {
-                            interval.reset();
-                            continue;
+                    // Sleep at 0% CPU until a download starts, a scheduled item becomes due, or shutdown occurs.
+                    match next_schedule_wait {
+                        Some(wait) => {
+                            tokio::select! {
+                                _ = mgr.inner.shutdown.cancelled() => break,
+                                _ = mgr.inner.ticker_wake.notified() => {
+                                    interval.reset();
+                                    continue;
+                                }
+                                _ = tokio::time::sleep(wait) => {
+                                    continue;
+                                }
+                            }
+                        }
+                        None => {
+                            tokio::select! {
+                                _ = mgr.inner.shutdown.cancelled() => break,
+                                _ = mgr.inner.ticker_wake.notified() => {
+                                    interval.reset();
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
@@ -1016,7 +1347,6 @@ impl DownloadManager {
                             if dt >= 0.05 {
                                 let delta = cur_bytes.saturating_sub(rt.last_bytes);
                                 let inst_bps = delta as f64 / dt;
-                                // Smooth EWMA (alpha = 0.35) for responsive yet flicker-free speed readout.
                                 if rt.ewma_speed_bps == 0.0 {
                                     rt.ewma_speed_bps = inst_bps;
                                 } else {
@@ -1027,7 +1357,6 @@ impl DownloadManager {
                                 rt.last_tick = now;
                             }
                             rt.tick_count = rt.tick_count.wrapping_add(1);
-                            // Append a speed graph sample every 4 ticks (~500ms).
                             if rt.tick_count.is_multiple_of(4) {
                                 if entry.speed_history.len() >= MAX_SPEED_HISTORY {
                                     entry.speed_history.pop_front();
@@ -1065,7 +1394,7 @@ impl DownloadManager {
             tracing::error!("Failed to save state: {err}");
         }
 
-        let _ = self.inner.snapshot_tx.send(snap);
+        self.inner.snapshot_tx.send_replace(snap);
         self.notify_ui();
     }
 
@@ -1074,7 +1403,7 @@ impl DownloadManager {
             let state = self.inner.state.lock().expect("state poisoned");
             build_snapshot(&state)
         };
-        let _ = self.inner.snapshot_tx.send(snap);
+        self.inner.snapshot_tx.send_replace(snap);
         self.notify_ui();
     }
 
@@ -1095,10 +1424,18 @@ fn build_snapshot(state: &StateInner) -> ManagerSnapshot {
     let downloads: Vec<DownloadSnapshot> = state.downloads.iter().map(|d| d.to_snapshot()).collect();
     let global_speed_bps = downloads.iter().map(|d| d.speed_bps).sum();
     let active_count = downloads.iter().filter(|d| d.status.is_active()).count();
+    let scheduled_count = downloads
+        .iter()
+        .filter(|d| d.status == DownloadStatus::Scheduled)
+        .count();
     ManagerSnapshot {
         downloads,
         global_speed_bps,
         active_count,
+        scheduled_count,
+        ipc_listening_port: state.ipc_listening_port,
+        browser_capture_seq: state.browser_capture_seq,
+        last_browser_capture: state.last_browser_capture.clone(),
         config: state.config.clone(),
     }
 }
@@ -1107,4 +1444,46 @@ fn make_part_path(dest: &std::path::Path) -> PathBuf {
     let mut os = dest.as_os_str().to_os_string();
     os.push(".boltdm");
     PathBuf::from(os)
+}
+
+fn resolve_unique_for_state(
+    save_dir: &std::path::Path,
+    filename: &str,
+    existing: &[DownloadEntry],
+    ignore_id: Option<DownloadId>,
+) -> PathBuf {
+    let is_taken = |candidate: &std::path::Path| -> bool {
+        let part = make_part_path(candidate);
+        if candidate.exists() || part.exists() {
+            return true;
+        }
+        existing.iter().any(|e| {
+            ignore_id != Some(e.id) && (e.dest_path == candidate || e.part_path == part)
+        })
+    };
+
+    let base = resolve_unique_path(save_dir, filename);
+    if !is_taken(&base) {
+        return base;
+    }
+
+    let path = std::path::Path::new(filename);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    let ext = path.extension().and_then(|e| e.to_str());
+
+    for n in 1..=9999 {
+        let alt = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let p = save_dir.join(alt);
+        if !is_taken(&p) {
+            return p;
+        }
+    }
+
+    save_dir.join(format!("{stem}_{}", Uuid::new_v4()))
 }
