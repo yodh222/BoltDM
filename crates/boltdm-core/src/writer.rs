@@ -13,7 +13,9 @@ pub const WRITE_BUFFER_CAPACITY: usize = 256 * 1024;
 /// workers to write concurrently to exact byte offsets with zero final merge step.
 pub fn prepare_part_file(part_path: &Path, total_size: Option<u64>) -> Result<(), CoreError> {
     if let Some(parent) = part_path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
     }
 
     let file = OpenOptions::new()
@@ -108,7 +110,9 @@ pub struct SequentialWriter {
 impl SequentialWriter {
     pub fn create(part_path: &Path) -> Result<Self, CoreError> {
         if let Some(parent) = part_path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let file = OpenOptions::new()
             .create(true)

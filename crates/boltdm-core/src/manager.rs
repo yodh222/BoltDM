@@ -212,6 +212,7 @@ struct StateInner {
 type UpdateCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct ManagerInner {
+    rt: tokio::runtime::Handle,
     client: Client,
     state_path: PathBuf,
     limiter: Arc<BandwidthLimiter>,
@@ -235,6 +236,16 @@ impl DownloadManager {
 
     /// Initialize `DownloadManager` with a custom state file path (ideal for tests).
     pub fn with_state_path(client: Client, state_path: PathBuf) -> Self {
+        Self::with_handle(client, state_path, tokio::runtime::Handle::current())
+    }
+
+    /// Initialize `DownloadManager` with an explicit Tokio runtime handle so every method
+    /// (`add_download`, `resume`, `remove`, etc.) is 100% safe to call from non-Tokio GUI/tray threads.
+    pub fn with_handle(
+        client: Client,
+        state_path: PathBuf,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
         let persisted = load_state(&state_path);
         let limiter = Arc::new(BandwidthLimiter::new(
             persisted.config.global_speed_limit_bps,
@@ -255,6 +266,7 @@ impl DownloadManager {
 
         let manager = Self {
             inner: Arc::new(ManagerInner {
+                rt,
                 client,
                 state_path,
                 limiter,
@@ -487,7 +499,7 @@ impl DownloadManager {
         if delete_files {
             let part = removed.part_path;
             let dest = removed.dest_path;
-            tokio::spawn(async move {
+            self.inner.rt.spawn(async move {
                 // Brief grace period if workers were still closing handles on Windows.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let _ = std::fs::remove_file(&part);
@@ -619,7 +631,7 @@ impl DownloadManager {
             self.inner.ticker_wake.notify_one();
             for id in to_start {
                 let mgr = self.clone();
-                tokio::spawn(async move {
+                self.inner.rt.spawn(async move {
                     mgr.run_download_task(id).await;
                 });
             }
@@ -728,7 +740,15 @@ impl DownloadManager {
                     continue;
                 };
 
-                if let Err(err) = prepare_part_file(&part_path, Some(total)) {
+                let prep_path = part_path.clone();
+                let prep_res = tokio::task::spawn_blocking(move || {
+                    prepare_part_file(&prep_path, Some(total))
+                })
+                .await
+                .map_err(|e| CoreError::Other(format!("Pre-allocation task failed: {e}")))
+                .and_then(|r| r);
+
+                if let Err(err) = prep_res {
                     self.finish_task_cleanup(id, DownloadStatus::Failed(err.to_string()));
                     return;
                 }
@@ -958,7 +978,7 @@ impl DownloadManager {
 
     fn spawn_ticker(&self) {
         let mgr = self.clone();
-        tokio::spawn(async move {
+        self.inner.rt.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(TICK_INTERVAL_MS));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut checkpoint_ticks: u32 = 0;

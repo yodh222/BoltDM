@@ -469,3 +469,50 @@ async fn global_speed_limit_throttles_throughput() {
     assert_eq!(actual_sha, expected_sha);
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn add_and_resume_from_non_tokio_os_thread() {
+    let (payload, expected_sha) = generate_payload(2 * 1024 * 1024);
+    let addr = spawn_test_server(ServerState {
+        payload,
+        etag: "\"gui-thread-v1\"".into(),
+        fail_first_n_range_gets: Arc::new(AtomicUsize::new(0)),
+        throttle_zero_range: false,
+        gentle_delay_ms: 0,
+    })
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let mgr = DownloadManager::with_state_path(
+        build_http_client().unwrap(),
+        tmp.path().join("state.json"),
+    );
+
+    // Simulate eframe/winit GUI main thread (completely outside Tokio runtime context!)
+    let mgr_clone = mgr.clone();
+    let save_dir = tmp.path().to_path_buf();
+    let url = format!("http://{addr}/ranged");
+    let id = std::thread::spawn(move || {
+        let id = mgr_clone
+            .add_download(AddDownloadRequest {
+                url,
+                save_dir: Some(save_dir),
+                filename: Some("from_gui_thread.bin".into()),
+                connections: Some(8),
+                start_immediately: false,
+                probe: None,
+            })
+            .unwrap();
+        // Calling resume() from a non-Tokio thread MUST NOT panic!
+        mgr_clone.resume(id).unwrap();
+        id
+    })
+    .join()
+    .expect("GUI thread panicked on add_download/resume");
+
+    let finished = wait_for_terminal(&mgr, id, Duration::from_secs(15)).await;
+    assert_eq!(finished.status, DownloadStatus::Completed);
+    let actual_sha = mgr.verify_sha256(id).await.unwrap();
+    assert_eq!(actual_sha, expected_sha);
+    mgr.shutdown().await;
+}
