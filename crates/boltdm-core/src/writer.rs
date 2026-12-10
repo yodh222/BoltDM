@@ -25,6 +25,9 @@ pub fn prepare_part_file(part_path: &Path, total_size: Option<u64>) -> Result<()
         .read(true)
         .open(part_path)?;
 
+    #[cfg(windows)]
+    try_mark_sparse(&file);
+
     if let Some(size) = total_size {
         if file.metadata()?.len() != size {
             file.set_len(size)?;
@@ -32,6 +35,44 @@ pub fn prepare_part_file(part_path: &Path, total_size: Option<u64>) -> Result<()
     }
 
     Ok(())
+}
+
+/// Mark the `.boltdm` file as NTFS sparse on Windows before `set_len(total_size)`.
+/// Without `FSCTL_SET_SPARSE`, writing the first chunk of a high-offset segment (e.g. 5.6 GB
+/// into a 6.4 GB ISO) forces NTFS to synchronously zero-fill gigabytes on disk, stalling workers.
+#[cfg(windows)]
+fn try_mark_sparse(file: &File) {
+    use std::os::windows::io::AsRawHandle;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            h_device: *mut std::ffi::c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const std::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut std::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    let mut bytes_returned: u32 = 0;
+    // Best-effort: succeeds on NTFS/ReFS, harmlessly ignored on FAT32/exFAT.
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        );
+    }
 }
 
 /// Open an independent write handle to the pre-allocated `.boltdm` file for a single worker.

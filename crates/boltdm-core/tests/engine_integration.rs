@@ -516,3 +516,68 @@ async fn add_and_resume_from_non_tokio_os_thread() {
     assert_eq!(actual_sha, expected_sha);
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+#[ignore = "requires internet access to releases.ubuntu.com"]
+async fn live_ubuntu_iso_probe_and_partial_download() {
+    let url = "https://releases.ubuntu.com/26.04.1/ubuntu-26.04.1-desktop-amd64.iso";
+    let tmp = TempDir::new().unwrap();
+    let mgr = DownloadManager::with_state_path(
+        build_http_client().unwrap(),
+        tmp.path().join("state.json"),
+    );
+
+    let probe = mgr.probe(url).await.expect("live probe failed");
+    println!(
+        "Live probe OK: file={}, size={:?}, supports_range={}, etag={:?}",
+        probe.filename, probe.total_size, probe.supports_range, probe.etag
+    );
+    assert!(probe.supports_range);
+    assert!(probe.total_size.unwrap_or(0) > 1_000_000_000);
+
+    // Start from non-Tokio thread with 8 connections, download >= 1 MB, then cleanly pause.
+    let mgr_c = mgr.clone();
+    let dir = tmp.path().to_path_buf();
+    let id = std::thread::spawn(move || {
+        mgr_c
+            .add_download(AddDownloadRequest {
+                url: url.to_string(),
+                save_dir: Some(dir),
+                filename: None,
+                connections: Some(8),
+                start_immediately: true,
+                probe: None,
+            })
+            .unwrap()
+    })
+    .join()
+    .unwrap();
+
+    let mut rx = mgr.subscribe();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let snap = rx.borrow().clone();
+        if let Some(d) = snap.downloads.iter().find(|d| d.id == id) {
+            if let DownloadStatus::Failed(ref err) = d.status {
+                panic!("Live download failed: {err}");
+            }
+            if d.downloaded_bytes >= 1024 * 1024 {
+                println!(
+                    "Live multi-segment OK: downloaded={} bytes, speed={} B/s, active_workers={}, segments={}",
+                    d.downloaded_bytes,
+                    d.speed_bps,
+                    d.active_workers,
+                    d.segments.len()
+                );
+                assert!(d.supports_range);
+                assert_eq!(d.segments.len(), 8);
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "Timed out waiting for 1 MB from Ubuntu mirror");
+        let _ = tokio::time::timeout(Duration::from_millis(100), rx.changed()).await;
+    }
+
+    mgr.pause(id).unwrap();
+    mgr.shutdown().await;
+}
